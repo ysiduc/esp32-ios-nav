@@ -6,6 +6,7 @@ import 'services/esp_stream_service.dart';
 import 'services/google_maps_relay_service.dart';
 import 'services/navigation_manager.dart';
 
+import 'services/android_bridge_service.dart';
 import 'services/phone_media_service.dart';
 import 'services/phone_call_service.dart';
 import 'services/custom_theme_service.dart';
@@ -81,6 +82,32 @@ class Esp32NavApp extends StatelessWidget {
               bleService: bleService,
               navManager: navManager,
               streamService: streamService,
+              mediaService: mediaService,
+            );
+            return prev;
+          },
+        ),
+        ChangeNotifierProxyProvider4<BleService, EspStreamService, NavigationManager,
+            PhoneMediaService, AndroidBridgeService>(
+          create: (ctx) => AndroidBridgeService(
+            bleService: Provider.of<BleService>(ctx, listen: false),
+            espStreamService: Provider.of<EspStreamService>(ctx, listen: false),
+            navManager: Provider.of<NavigationManager>(ctx, listen: false),
+            mediaService: Provider.of<PhoneMediaService>(ctx, listen: false),
+          ),
+          update: (ctx, bleService, streamService, navManager, mediaService, prev) {
+            if (prev == null) {
+              return AndroidBridgeService(
+                bleService: bleService,
+                espStreamService: streamService,
+                navManager: navManager,
+                mediaService: mediaService,
+              );
+            }
+            prev.updateReferences(
+              bleService: bleService,
+              espStreamService: streamService,
+              navManager: navManager,
               mediaService: mediaService,
             );
             return prev;

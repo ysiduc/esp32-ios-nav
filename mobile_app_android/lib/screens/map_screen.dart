@@ -25,6 +25,7 @@ import '../services/saved_places_service.dart';
 import '../services/search_service.dart';
 import '../services/map_settings_service.dart';
 import '../widgets/map_provider_settings_sheet.dart';
+import '../widgets/waze_stream_panel.dart';
 
 enum MapThemeMode {
   streets,         // Apple / Goong Streets (clean light aesthetic)
@@ -1300,11 +1301,14 @@ class MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           if (!isDriving)
             Positioned(
               right: 16,
-              bottom: _viewMode == 0
-                  ? 95
-                  : (_viewMode == 2
-                      ? (MediaQuery.of(context).size.height * 0.54).clamp(395.0, 520.0)
-                      : 325),
+              top: (!kIsWeb && Platform.isAndroid && _viewMode == 0) ? 72 : null,
+              bottom: (!kIsWeb && Platform.isAndroid && _viewMode == 0)
+                  ? null
+                  : (_viewMode == 0
+                      ? 95
+                      : (_viewMode == 2
+                          ? (MediaQuery.of(context).size.height * 0.54).clamp(395.0, 520.0)
+                          : 325)),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -1438,13 +1442,22 @@ class MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           // -----------------------------------------------------------
           // 7. Bottom Panels (Browse / Place Sheet / Route Preview)
           // -----------------------------------------------------------
-          // Mode 0: Browse Map Bottom Search Capsule (Screenshot 1)
+          // Mode 0: Browse Map Bottom Search Capsule (+ Android Waze Stream Bridge Panel)
           if (!isDriving && _viewMode == 0)
             Positioned(
               bottom: 20,
               left: 16,
               right: 16,
-              child: _buildAppleBottomSearchCapsule(),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (!kIsWeb && Platform.isAndroid) ...[
+                    const WazeStreamControlPanel(),
+                    const SizedBox(height: 10),
+                  ],
+                  _buildAppleBottomSearchCapsule(),
+                ],
+              ),
             ),
 
           // Mode 1: Place Details Inspector Sheet (Screenshot 3)

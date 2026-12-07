@@ -26,6 +26,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- Notifications, Phone Calls & Media Sync to ESP32 (ANCS/AMS Android equivalent) -->
@@ -82,13 +83,24 @@
             android:exported="false"
             android:foregroundServiceType="location|connectedDevice" />
 
+        <!-- Foreground Service streaming Waze / WazeMod screen frames to ESP32-S3 via MediaProjection -->
+        <service
+            android:name=".WazeScreenStreamService"
+            android:foregroundServiceType="mediaProjection"
+            android:exported="false" />
+
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
     </application>
     <queries>
+        <package android:name="com.waze" />
         <package android:name="com.google.android.apps.maps" />
         <package android:name="com.google.android.tts" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>

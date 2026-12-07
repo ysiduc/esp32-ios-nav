@@ -229,7 +229,9 @@ class EspNotificationListenerService : NotificationListenerService() {
             lastPositionUpdateElapsedRealtime = SystemClock.elapsedRealtime()
 
             if (pushUpdate && changed) {
-                MainActivity.onNativeMediaUpdated(getCurrentMediaMap())
+                val map = getCurrentMediaMap()
+                MainActivity.onNativeMediaUpdated(map)
+                AndroidNotificationBridge.emitMedia(map)
             }
         } catch (_: Throwable) {}
     }
@@ -289,13 +291,14 @@ class EspNotificationListenerService : NotificationListenerService() {
         // Ignore non-call ongoing foreground service notifications
         if (isOngoing) return
 
-        // 2. Map package name to ESP32 notification app type ('zalo', 'messenger', 'sms', 'bell')
+        // 2. Map package name to ESP32 notification app type ('zalo', 'messenger', 'telegram', 'sms', 'bell')
         val lowerPkg = pkg.lowercase()
         val appType = when {
             lowerPkg.contains("zalo") -> "zalo"
             lowerPkg.contains("facebook.orca") || lowerPkg.contains("facebook.mlite") || lowerPkg.contains("messenger") -> "messenger"
+            lowerPkg.contains("telegram") -> "telegram"
             lowerPkg.contains("mms") || lowerPkg.contains("messaging") || lowerPkg.contains("sms") ||
-                    lowerPkg.contains("telegram") || lowerPkg.contains("whatsapp") || lowerPkg.contains("viber") -> "sms"
+                    lowerPkg.contains("whatsapp") || lowerPkg.contains("viber") -> "sms"
             else -> "sms"
         }
 
@@ -311,6 +314,7 @@ class EspNotificationListenerService : NotificationListenerService() {
         val cleanTitle = if (rawTitle.isNotEmpty()) rawTitle else appType.uppercase()
         val cleanMsg = if (rawText.isNotEmpty()) rawText else rawTitle
         MainActivity.onNativeIncomingNotification(appType, cleanTitle, cleanMsg)
+        AndroidNotificationBridge.emitNotification(appType, cleanTitle, cleanMsg, pkg)
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {

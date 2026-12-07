@@ -96,6 +96,16 @@ class PhoneMediaService extends ChangeNotifier {
     }
   }
 
+  void applyBridgeMedia(Map<String, dynamic> data) {
+    _updateMedia(
+      (data['title'] as String?) ?? '',
+      (data['artist'] as String?) ?? '',
+      (data['isPlaying'] as bool?) ?? false,
+      ((data['duration'] as num?) ?? 0.0).toDouble(),
+      ((data['elapsedTime'] as num?) ?? 0.0).toDouble(),
+    );
+  }
+
   /// Allow manual test injection from UI or simulation
   void setMockSong(String title, String artist) {
     _updateMedia(title, artist, true, 210.0, 45.0);

@@ -234,7 +234,7 @@ class EspNavPayload {
   }
 
   /// Compact MTU-safe JSON payload format (Guaranteed <= 180 UTF-8 bytes for 100% reliable BLE transmission)
-  String toJsonString() {
+  String toJsonString({bool includeBattery = true}) {
     final map = <String, dynamic>{
       'nav': isNavigating ? 1 : 0,
       'turn': turnCode,
@@ -245,7 +245,7 @@ class EspNavPayload {
       'street': truncateUtf8Bytes(sanitizedStreet, 36),
       'speed': currentSpeed,
       'clock': phoneClock,
-      'bat': batteryLevel,
+      if (includeBattery) 'bat': batteryLevel,
     };
     if (heading != 0) {
       map['head'] = heading;

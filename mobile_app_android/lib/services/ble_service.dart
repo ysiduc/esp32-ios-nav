@@ -76,6 +76,11 @@ class BleService extends ChangeNotifier {
   bool? _espReportedTcpConnected;
   DateTime _lastHotspotRecoveryAt = DateTime.fromMillisecondsSinceEpoch(0);
   bool _hotspotRecoveryInFlight = false;
+  bool _forceBleMapStream = false;
+  bool _suppressNavJsonForBleStream = false;
+  int? _lastSentBatteryLevel;
+  bool _isSendingBleJpeg = false;
+  int _bleJpegFrameSeq = 0;
   String _customBleName = 'Hoa hướng dương';
   String _wifiSsid = 'Hoa hướng dương';
   String _wifiPass = '12345678';
@@ -112,6 +117,9 @@ class BleService extends ChangeNotifier {
   String? get wifiGatewayIp => _wifiGatewayIp;
   bool? get espReportedTcpConnected => _espReportedTcpConnected;
   bool get isHotspotRecoveryInFlight => _hotspotRecoveryInFlight;
+  bool get forceBleMapStream => _forceBleMapStream;
+  bool get isBleMapStreamSuppressingNavJson => _suppressNavJsonForBleStream;
+  bool get isSendingBleJpeg => _isSendingBleJpeg;
   String get wifiSsid => _wifiSsid;
   String get wifiPass => _wifiPass;
   bool get hotspotModeEnabled => _hotspotModeEnabled;
@@ -273,6 +281,7 @@ class BleService extends ChangeNotifier {
       final savedPendingSync = prefs.getBool('esp_pending_cfg_sync');
       final savedId = prefs.getString('esp_last_ble_id');
       final savedBrightness = prefs.getInt('esp_brightness_pct');
+      final savedForceBleStream = prefs.getBool('esp_force_ble_map_stream');
       if (savedBle != null && savedBle.trim().isNotEmpty) {
         final v = savedBle.trim();
         _customBleName = v == 'ysiducnaga' ? 'Hoa hướng dương' : v;
@@ -302,6 +311,9 @@ class BleService extends ChangeNotifier {
       }
       if (savedBrightness != null) {
         _brightnessPct = savedBrightness.clamp(5, 100);
+      }
+      if (savedForceBleStream != null) {
+        _forceBleMapStream = savedForceBleStream;
       }
       notifyListeners();
     } catch (_) {}
@@ -366,6 +378,32 @@ class BleService extends ChangeNotifier {
         probeEsp32Wifi();
       }
     });
+  }
+
+  /// Toggles forcing map frame transmission over BLE (0xAA 0xBB chunked JPEG).
+  Future<void> setForceBleMapStream(bool enabled) async {
+    if (_forceBleMapStream == enabled) return;
+    _forceBleMapStream = enabled;
+    if (!enabled) {
+      _suppressNavJsonForBleStream = false;
+    }
+    _addLog(
+      enabled
+          ? 'Đã BẬT chế độ ép stream bản đồ qua BLE'
+          : 'Đã TẮT chế độ ép stream BLE (ưu tiên Wi-Fi HD)',
+      isTx: true,
+    );
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('esp_force_ble_map_stream', enabled);
+    } catch (_) {}
+  }
+
+  /// Suppresses periodic Màn 2 BLE JSON payloads while Màn 3 BLE map streaming is active.
+  void setBleMapStreamSuppressingNavJson(bool suppress) {
+    if (_suppressNavJsonForBleStream == suppress) return;
+    _suppressNavJsonForBleStream = suppress;
   }
 
   /// Reset WiFi status to disconnected when stream socket fails
@@ -519,6 +557,7 @@ class BleService extends ChangeNotifier {
     sb.writeln('Device ID / MAC: ${_connectedDevice?.remoteId.str ?? "N/A"}');
     sb.writeln('ATT MTU: $currentMtu (Payload chunk an toan: $safeChunkSize bytes)');
     sb.writeln('Trang thai Wi-Fi: $_wifiStatus (IP: ${_wifiIp ?? "N/A"}:$_wifiPort)');
+    sb.writeln('Che do ep BLE Map Stream: ${_forceBleMapStream ? "BAT" : "TAT"}');
     sb.writeln('Tong so ban ghi log: ${_logs.length}');
     sb.writeln('================================================================\n');
 
@@ -918,6 +957,7 @@ class BleService extends ChangeNotifier {
             'brightness': _brightnessPct,
           });
           await sendRawJson(handshake);
+          _lastSentBatteryLevel = bat;
           _addLog('Đã gửi gói tin kích hoạt Navigation sang ESP32 (Pin: $bat%)', isTx: true);
           await Future.delayed(const Duration(milliseconds: 120));
           if (_pendingConfigPushOnConnect) {
@@ -979,6 +1019,7 @@ class BleService extends ChangeNotifier {
                     'brightness': _brightnessPct,
                   });
                   await sendRawJson(handshake);
+                  _lastSentBatteryLevel = bat;
                   _addLog('Đã gửi lại APP_CONNECT sau auto-reconnect (Pin: $bat%)', isTx: true);
                 } catch (_) {}
               } else {
@@ -1027,14 +1068,23 @@ class BleService extends ChangeNotifier {
     _lastTxTime = DateTime.now();
     _heartbeatTimer = Timer.periodic(const Duration(milliseconds: 2500), (_) {
       if (!_isConnected || _writeCharacteristic == null) return;
+      if (_suppressNavJsonForBleStream) return;
       final diff = DateTime.now().difference(_lastTxTime).inMilliseconds;
       if (diff >= 3500) {
         final now = DateTime.now();
         final h = now.hour.toString().padLeft(2, '0');
         final m = now.minute.toString().padLeft(2, '0');
         getBatteryLevel().then((bat) {
-          if (_isConnected && _writeCharacteristic != null) {
-            sendRawString('{"type":"PING","clock":"$h:$m","bat":$bat}');
+          if (_isConnected && _writeCharacteristic != null && !_suppressNavJsonForBleStream) {
+            final includeBat = _lastSentBatteryLevel != bat;
+            final pingJson = includeBat
+                ? '{"type":"PING","clock":"$h:$m","bat":$bat}'
+                : '{"type":"PING","clock":"$h:$m"}';
+            sendRawString(pingJson).then((ok) {
+              if (ok && includeBat) {
+                _lastSentBatteryLevel = bat;
+              }
+            });
           }
         });
       }
@@ -1091,7 +1141,12 @@ class BleService extends ChangeNotifier {
 
   /// Send Navigation Payload to ESP32 (ALWAYS via BLE per architecture)
   Future<bool> sendNavPayload(EspNavPayload payload) async {
-    final jsonStr = payload.toJsonString();
+    if (_suppressNavJsonForBleStream && payload.isNavigating) {
+      return false;
+    }
+
+    final includeBat = _lastSentBatteryLevel != payload.batteryLevel;
+    final jsonStr = payload.toJsonString(includeBattery: includeBat);
 
     if (!_isConnected || _writeCharacteristic == null) {
       return false;
@@ -1114,6 +1169,9 @@ class BleService extends ChangeNotifier {
       );
 
       _lastTxTime = DateTime.now();
+      if (includeBat) {
+        _lastSentBatteryLevel = payload.batteryLevel;
+      }
       _addLog('TX [BLE ${payload.turnCode}|${payload.distanceToTurn}m]: $jsonStr');
       return true;
     } catch (e) {
@@ -1152,6 +1210,78 @@ class BleService extends ChangeNotifier {
   /// Safe BLE packet payload size calculated from iOS CoreBluetooth ATT MTU (max 185 -> payload max 180)
   int get currentMtu => _connectedDevice?.mtuNow ?? 185;
   int get safeChunkSize => (currentMtu > 23 ? (currentMtu - 5).clamp(20, 180) : 175);
+  int get bleImageChunkPayloadSize =>
+      ((currentMtu > 23 ? (currentMtu - 3).clamp(25, 240) : 180) - 5).clamp(20, 235);
+
+  /// Encodes a JPEG frame into firmware 0xAA 0xBB chunked BLE packets.
+  @visibleForTesting
+  static List<Uint8List> buildBleJpegPackets(
+    Uint8List jpegBytes, {
+    required int frameId,
+    required int maxPayloadPerChunk,
+  }) {
+    if (jpegBytes.isEmpty || jpegBytes.length > 32700 || maxPayloadPerChunk < 16) {
+      return const [];
+    }
+    final totalChunks = (jpegBytes.length / maxPayloadPerChunk).ceil();
+    if (totalChunks <= 0 || totalChunks > 255) {
+      return const [];
+    }
+    final packets = <Uint8List>[];
+    final safeFrameId = frameId & 0xFF;
+    for (var idx = 0; idx < totalChunks; idx++) {
+      final start = idx * maxPayloadPerChunk;
+      final end = (start + maxPayloadPerChunk).clamp(0, jpegBytes.length);
+      final chunkLen = end - start;
+      final pkt = Uint8List(5 + chunkLen);
+      pkt[0] = 0xAA;
+      pkt[1] = 0xBB;
+      pkt[2] = safeFrameId;
+      pkt[3] = totalChunks & 0xFF;
+      pkt[4] = idx & 0xFF;
+      pkt.setRange(5, pkt.length, jpegBytes, start);
+      packets.add(pkt);
+    }
+    return packets;
+  }
+
+  /// Sends a JPEG map frame over BLE GATT using 0xAA 0xBB chunking.
+  Future<bool> sendJpegFrameOverBle(Uint8List jpegBytes) async {
+    if (!_isConnected || _writeCharacteristic == null || _isSendingBleJpeg) {
+      return false;
+    }
+    final payloadMax = bleImageChunkPayloadSize;
+    final packets = buildBleJpegPackets(
+      jpegBytes,
+      frameId: _bleJpegFrameSeq,
+      maxPayloadPerChunk: payloadMax,
+    );
+    if (packets.isEmpty) {
+      _addLog('Ảnh BLE map vượt giới hạn chunk (${jpegBytes.length} B)', isError: true);
+      return false;
+    }
+    _bleJpegFrameSeq = (_bleJpegFrameSeq + 1) & 0xFF;
+    _isSendingBleJpeg = true;
+    final useWithoutResponse = _writeCharacteristic!.properties.writeWithoutResponse;
+    final pacingMs = payloadMax >= 160 ? 3 : 5;
+    try {
+      for (var i = 0; i < packets.length; i++) {
+        final char = _writeCharacteristic;
+        if (!_isConnected || char == null) return false;
+        await char.write(packets[i], withoutResponse: useWithoutResponse);
+        _lastTxTime = DateTime.now();
+        if (i + 1 < packets.length) {
+          await Future<void>.delayed(Duration(milliseconds: pacingMs));
+        }
+      }
+      return true;
+    } catch (e) {
+      _addLog('Lỗi gửi map BLE: $e', isError: true);
+      return false;
+    } finally {
+      _isSendingBleJpeg = false;
+    }
+  }
 
   /// Send binary byte array over BLE (e.g. JPEG frames)
   Future<bool> sendRawBytes(Uint8List bytes) async {
@@ -1195,6 +1325,10 @@ class BleService extends ChangeNotifier {
     _wifiIp = null;
     _espStaIp = null;
     _wifiGatewayIp = null;
+    _espReportedTcpConnected = null;
+    _lastSentBatteryLevel = null;
+    _suppressNavJsonForBleStream = false;
+    _isSendingBleJpeg = false;
     _disableBackgroundKeepAlive();
     _addLog('Đã ngắt kết nối BLE', isTx: false);
     notifyListeners();

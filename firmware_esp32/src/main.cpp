@@ -15,7 +15,7 @@
 #include "ams_service.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "2.0.0"
+#define FW_VERSION "2.0.2"
 #endif
 
 // ESP32 SoftAP (no Internet):
@@ -648,11 +648,15 @@ void processJsonPacket(const char* jsonStr) {
   if (!doc["bat"].isNull()) {
     int b = doc["bat"].as<int>();
     if (b >= 0 && b <= 100) {
-      curBattery = (uint8_t)b;
+      uint8_t nextBat = (uint8_t)b;
+      bool changed = (nextBat != curBattery);
+      curBattery = nextBat;
       display.updateBattery(curBattery);
-      prefs.begin("nav_state", false);
-      prefs.putUChar("bat", curBattery);
-      prefs.end();
+      if (changed) {
+        prefs.begin("nav_state", false);
+        prefs.putUChar("bat", curBattery);
+        prefs.end();
+      }
     }
   }
   if (doc["head"].is<int>()) curHeading = doc["head"];
@@ -1523,8 +1527,8 @@ void loop() {
     Serial.println("[BLE] Grace period expired (>6s). Returned to Standby.");
   }
 
-  // 2. Update HUD and status UI
-  bool isStreaming = display.isAppConnected() && (wsConnected || tcpConnected) && (millis() - lastFrameTime < 4000);
+  // 2. Update HUD and status UI (recognize active Wi-Fi or BLE 0xAA 0xBB image stream)
+  bool isStreaming = display.isAppConnected() && (wsConnected || tcpConnected || bleConnected) && (millis() - lastFrameTime < 4000);
   display.update(isStreaming);
 
   // 3. Delayed Security Request execution to prompt iOS native Pairing dialog

@@ -51,7 +51,9 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import android.media.projection.MediaProjectionManager
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -69,9 +71,28 @@ class MainActivity : FlutterActivity() {
         private const val REQ_PICK_ZIP = 9001
         private const val REQ_SAVE_FILE = 9002
         private const val REQ_PERMISSIONS = 9003
+        private const val REQ_MEDIA_PROJECTION = 9004
 
         @Volatile
         private var currentActivity: MainActivity? = null
+
+        fun onNativeWazeStreamStopped(reason: String) {
+            val act = currentActivity ?: return
+            act.mainHandler.post {
+                try {
+                    act.androidBridgeChannel?.invokeMethod("onWazeStreamStopped", mapOf("reason" to reason))
+                } catch (_: Throwable) {}
+            }
+        }
+
+        fun onNativeWazeStreamStats(stats: Map<String, Any>) {
+            val act = currentActivity ?: return
+            act.mainHandler.post {
+                try {
+                    act.androidBridgeChannel?.invokeMethod("onWazeStreamStats", stats)
+                } catch (_: Throwable) {}
+            }
+        }
 
         fun onNativeMediaUpdated(mediaMap: Map<String, Any>) {
             val act = currentActivity ?: return
@@ -153,6 +174,7 @@ class MainActivity : FlutterActivity() {
     var callChannel: MethodChannel? = null
     var gmapsChannel: MethodChannel? = null
     var appleMapsChannel: MethodChannel? = null
+    var androidBridgeChannel: MethodChannel? = null
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -179,6 +201,12 @@ class MainActivity : FlutterActivity() {
     private var pendingZipPickResult: MethodChannel.Result? = null
     private var pendingSaveBytes: ByteArray? = null
     private var pendingSaveResult: MethodChannel.Result? = null
+    private var pendingProjectionResult: MethodChannel.Result? = null
+    private var pendingProjectionWsUrl: String = "ws://192.168.4.1:8080"
+    private var pendingProjectionCropMode: String = "auto"
+    private var pendingProjectionQuality: Int = 68
+    private var pendingProjectionFps: Int = 11
+    private var pendingProjectionTargetPkg: String = "com.waze"
     private val pendingPermissionWaiters = mutableListOf<MethodChannel.Result>()
     private var isPermissionRequestInFlight = false
 
@@ -539,6 +567,83 @@ class MainActivity : FlutterActivity() {
                 }
                 else -> result.notImplemented()
             }
+        }
+
+        // 5. Companion Bridge Channel for Waze Screen Streamer & Notification/Media EventChannel
+        androidBridgeChannel = MethodChannel(messenger, "com.ysiduc.esp32nav/android_bridge")
+        androidBridgeChannel?.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "startWazeStream" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val wsUrl = (args?.get("wsUrl") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: "ws://192.168.4.1:8080"
+                    val cropMode = (args?.get("cropMode") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: "auto"
+                    val jpegQuality = ((args?.get("jpegQuality") as? Number)?.toInt() ?: 68).coerceIn(50, 85)
+                    val fps = ((args?.get("fps") as? Number)?.toInt() ?: 11).coerceIn(8, 15)
+                    val targetPkg = (args?.get("targetPackage") as? String)?.trim() ?: "com.waze"
+
+                    pendingProjectionResult?.success(mapOf("started" to false, "reason" to "superseded"))
+                    pendingProjectionResult = result
+                    pendingProjectionWsUrl = wsUrl
+                    pendingProjectionCropMode = cropMode
+                    pendingProjectionQuality = jpegQuality
+                    pendingProjectionFps = fps
+                    pendingProjectionTargetPkg = targetPkg
+
+                    try {
+                        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+                    } catch (t: Throwable) {
+                        pendingProjectionResult = null
+                        result.success(mapOf("started" to false, "reason" to (t.message ?: "projection_intent_failed")))
+                    }
+                }
+                "stopWazeStream" -> {
+                    WazeScreenStreamService.stop(this)
+                    result.success(true)
+                }
+                "updateStreamConfig" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val cropMode = (args?.get("cropMode") as? String)?.trim() ?: "auto"
+                    val jpegQuality = ((args?.get("jpegQuality") as? Number)?.toInt() ?: 68).coerceIn(50, 85)
+                    val fps = ((args?.get("fps") as? Number)?.toInt() ?: 11).coerceIn(8, 15)
+                    WazeScreenStreamService.updateConfig(this, cropMode, jpegQuality, fps)
+                    result.success(true)
+                }
+                "isWazeStreamActive" -> {
+                    result.success(WazeScreenStreamService.isRunning)
+                }
+                "launchPackage" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val pkg = (args?.get("packageName") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: "com.waze"
+                    result.success(launchExternalPackage(pkg))
+                }
+                "isNotificationListenerEnabled" -> {
+                    result.success(isNotificationServiceEnabled())
+                }
+                "openNotificationListenerSettings" -> {
+                    openNotificationAccessSettings()
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        EventChannel(messenger, AndroidNotificationBridge.EVENT_CHANNEL_NAME)
+            .setStreamHandler(AndroidNotificationBridge.streamHandler)
+    }
+
+    private fun launchExternalPackage(packageName: String): Boolean {
+        return try {
+            val launchIntent = packageManager.getLaunchIntentForPackage(packageName) ?: return false
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(launchIntent)
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -1666,6 +1771,27 @@ class MainActivity : FlutterActivity() {
                 } catch (_: Throwable) {
                     mainHandler.post { res.success(false) }
                 }
+            }
+        } else if (requestCode == REQ_MEDIA_PROJECTION) {
+            val res = pendingProjectionResult
+            pendingProjectionResult = null
+            if (res == null) return
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                WazeScreenStreamService.start(
+                    context = this,
+                    resultCode = resultCode,
+                    data = data,
+                    wsUrl = pendingProjectionWsUrl,
+                    cropMode = pendingProjectionCropMode,
+                    jpegQuality = pendingProjectionQuality,
+                    fps = pendingProjectionFps
+                )
+                val launched = if (pendingProjectionTargetPkg.isNotEmpty()) {
+                    launchExternalPackage(pendingProjectionTargetPkg)
+                } else false
+                res.success(mapOf("started" to true, "launchedApp" to launched))
+            } else {
+                res.success(mapOf("started" to false, "reason" to "permission_denied"))
             }
         }
     }
