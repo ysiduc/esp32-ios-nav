@@ -600,20 +600,18 @@ class _BleScreenState extends State<BleScreen> with SingleTickerProviderStateMix
   }
 
   Widget _buildDeviceConfigCard(BleService bleService) {
-    final forceBle = bleService.forceBleMapStream;
-    final isWifi = !forceBle && bleService.isWifiConnected;
+    final bleMapEnabled = bleService.bleMapStreamEnabled;
+    final isWifi = bleService.isWifiConnected;
     final useHotspot = bleService.hotspotModeEnabled;
     final staJoined = bleService.espStaConnectedToHotspot;
     final hotspotName = bleService.hotspotSsid.trim();
 
     final String subtitleText;
-    if (forceBle) {
-      subtitleText = bleService.isConnected
-          ? 'Đang ép stream qua BLE • Không cần Wi-Fi'
-          : 'Đang bật ép BLE • Kết nối Bluetooth để truyền map';
-    } else if (isWifi) {
+    if (isWifi) {
       subtitleText =
           '${bleService.wifiIp}:${bleService.wifiPort} • Stream 30 FPS${useHotspot ? ' (Hotspot)' : ''}';
+    } else if (bleMapEnabled && bleService.isConnected) {
+      subtitleText = 'Chưa có Wi-Fi • Cho phép stream map qua BLE (mờ hơn)';
     } else if (useHotspot) {
       subtitleText = staJoined
           ? 'ESP32 IP: ${bleService.espStaIp} • Chờ stream bản đồ'
@@ -623,12 +621,13 @@ class _BleScreenState extends State<BleScreen> with SingleTickerProviderStateMix
     }
 
     final String statusHint;
-    if (forceBle) {
-      statusHint = bleService.isConnected
-          ? 'Đang ép truyền bản đồ qua Bluetooth BLE (Wi-Fi stream tạm tắt). Tắt công tắc trên để quay lại Wi-Fi 30 FPS.'
-          : 'Đã bật chế độ ép stream BLE. Hãy kết nối Bluetooth với ESP32 bên dưới để bắt đầu truyền bản đồ.';
-    } else if (isWifi) {
-      statusHint = 'Đang truyền bản đồ HD qua Wi-Fi ổn định (${bleService.wifiIp}:${bleService.wifiPort}).';
+    if (isWifi) {
+      statusHint =
+          'Đang truyền bản đồ HD qua Wi-Fi ổn định (${bleService.wifiIp}:${bleService.wifiPort})'
+          '${bleMapEnabled ? ' • Có BLE phụ trợ khi Wi-Fi khựng.' : '.'}';
+    } else if (bleMapEnabled && bleService.isConnected) {
+      statusHint =
+          'Chưa có Wi-Fi — đang cho phép stream bản đồ qua BLE (mờ hơn). Khi vào Wi-Fi sẽ tự chuyển lên 30 FPS HD.';
     } else if (useHotspot) {
       if (hotspotName.isEmpty) {
         statusHint = 'Bấm "Cài đặt" để nhập Tên Wi-Fi cá nhân và Mật khẩu Hotspot trên iPhone.';
@@ -640,12 +639,12 @@ class _BleScreenState extends State<BleScreen> with SingleTickerProviderStateMix
       }
     } else {
       statusHint =
-          'Vào Wi-Fi "${bleService.wifiSsid}" (Mật khẩu: ${bleService.wifiPass}) trên iPhone để truyền bản đồ 30 FPS.';
+          'Vào Wi-Fi "${bleService.wifiSsid}" (Mật khẩu: ${bleService.wifiPass}) trên iPhone để truyền bản đồ 30 FPS (khi chưa có Wi-Fi, dẫn đường mặc định ở Màn 2 trừ khi bật Stream map qua BLE).';
     }
 
-    final accentColor = forceBle
-        ? const Color(0xFF007AFF)
-        : (isWifi ? _successGreen : _primaryBlue);
+    final accentColor = isWifi
+        ? _successGreen
+        : (bleMapEnabled ? const Color(0xFF007AFF) : _primaryBlue);
 
     return Container(
       width: double.infinity,
@@ -654,9 +653,9 @@ class _BleScreenState extends State<BleScreen> with SingleTickerProviderStateMix
         color: _cardColor,
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
-          color: forceBle
-              ? const Color(0xFF007AFF).withAlpha(140)
-              : (isWifi ? _successGreen.withAlpha(150) : _borderColor),
+          color: isWifi
+              ? _successGreen.withAlpha(150)
+              : (bleMapEnabled ? _primaryBlue.withAlpha(120) : _borderColor),
           width: 1.2,
         ),
         boxShadow: [
@@ -680,11 +679,9 @@ class _BleScreenState extends State<BleScreen> with SingleTickerProviderStateMix
                   color: accentColor.withAlpha(22),
                 ),
                 child: Icon(
-                  forceBle
-                      ? Icons.bluetooth_connected_rounded
-                      : (isWifi
-                          ? Icons.wifi_tethering_rounded
-                          : (useHotspot ? Icons.cell_wifi_rounded : Icons.wifi_rounded)),
+                  isWifi
+                      ? Icons.wifi_tethering_rounded
+                      : (useHotspot ? Icons.cell_wifi_rounded : Icons.wifi_rounded),
                   color: accentColor,
                   size: 21,
                 ),
@@ -695,13 +692,11 @@ class _BleScreenState extends State<BleScreen> with SingleTickerProviderStateMix
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      forceBle
-                          ? 'Stream bản đồ qua BLE: Đang bật'
-                          : (isWifi ? 'Wi-Fi Stream ESP32: Đã kết nối' : 'Cài đặt Bluetooth & Wi-Fi ESP32'),
+                      isWifi
+                          ? 'Wi-Fi Stream ESP32: Đã kết nối'
+                          : 'Cài đặt Bluetooth & Wi-Fi ESP32',
                       style: TextStyle(
-                        color: forceBle
-                            ? const Color(0xFF007AFF)
-                            : (isWifi ? const Color(0xFF1E8E3E) : _textPrimary),
+                        color: isWifi ? const Color(0xFF1E8E3E) : _textPrimary,
                         fontSize: 14,
                         fontWeight: FontWeight.w700,
                       ),
@@ -785,17 +780,17 @@ class _BleScreenState extends State<BleScreen> with SingleTickerProviderStateMix
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             decoration: BoxDecoration(
-              color: forceBle ? _primaryBlue.withAlpha(14) : _bgColor,
+              color: bleMapEnabled ? _primaryBlue.withAlpha(14) : _bgColor,
               borderRadius: BorderRadius.circular(12),
               border: Border.all(
-                color: forceBle ? _primaryBlue.withAlpha(70) : Colors.transparent,
+                color: bleMapEnabled ? _primaryBlue.withAlpha(70) : Colors.transparent,
               ),
             ),
             child: Row(
               children: [
                 Icon(
                   Icons.bluetooth_drive_rounded,
-                  color: forceBle ? _primaryBlue : _textSecondary,
+                  color: bleMapEnabled ? _primaryBlue : _textSecondary,
                   size: 19,
                 ),
                 const SizedBox(width: 10),
@@ -804,7 +799,7 @@ class _BleScreenState extends State<BleScreen> with SingleTickerProviderStateMix
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       const Text(
-                        'Ép stream bản đồ qua BLE',
+                        'Stream map qua BLE',
                         style: TextStyle(
                           color: _textPrimary,
                           fontSize: 13,
@@ -812,20 +807,20 @@ class _BleScreenState extends State<BleScreen> with SingleTickerProviderStateMix
                         ),
                       ),
                       Text(
-                        forceBle
-                            ? 'Bật: Ép truyền map qua BLE (không cần Wi-Fi, FPS thấp)'
-                            : 'Tắt: Dùng Wi-Fi HD 30 FPS (khuyên dùng)',
+                        bleMapEnabled
+                            ? 'Bật: Cho phép stream Màn 3 qua BLE khi mất/khựng Wi-Fi (mờ hơn)'
+                            : 'Tắt: Mất Wi-Fi sẽ dẫn đường Màn 2; luôn ưu tiên Wi-Fi 30 FPS',
                         style: const TextStyle(color: _textSecondary, fontSize: 11),
-                        maxLines: 1,
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
                     ],
                   ),
                 ),
                 Switch.adaptive(
-                  value: forceBle,
+                  value: bleMapEnabled,
                   activeTrackColor: _primaryBlue,
-                  onChanged: (enabled) => _onForceBleStreamToggled(context, bleService, enabled),
+                  onChanged: (enabled) => _onBleMapStreamToggled(context, bleService, enabled),
                 ),
               ],
             ),
@@ -836,21 +831,21 @@ class _BleScreenState extends State<BleScreen> with SingleTickerProviderStateMix
             decoration: BoxDecoration(
               color: isWifi
                   ? _successGreen.withAlpha(18)
-                  : (forceBle ? _primaryBlue.withAlpha(16) : const Color(0xFFF2F2F7)),
+                  : (bleMapEnabled ? _primaryBlue.withAlpha(16) : const Color(0xFFF2F2F7)),
               borderRadius: BorderRadius.circular(10),
             ),
             child: Row(
               children: [
                 Icon(
-                  forceBle
-                      ? Icons.bluetooth_connected_rounded
-                      : (isWifi
-                          ? Icons.check_circle_rounded
+                  isWifi
+                      ? Icons.check_circle_rounded
+                      : (bleMapEnabled && bleService.isConnected
+                          ? Icons.bluetooth_connected_rounded
                           : (useHotspot && staJoined ? Icons.sensors_rounded : Icons.wifi_lock_rounded)),
-                  color: forceBle
-                      ? _primaryBlue
-                      : (isWifi
-                          ? const Color(0xFF1E8E3E)
+                  color: isWifi
+                      ? const Color(0xFF1E8E3E)
+                      : (bleMapEnabled && bleService.isConnected
+                          ? _primaryBlue
                           : (useHotspot && staJoined ? _primaryBlue : _textSecondary)),
                   size: 15,
                 ),
@@ -859,9 +854,11 @@ class _BleScreenState extends State<BleScreen> with SingleTickerProviderStateMix
                   child: Text(
                     statusHint,
                     style: TextStyle(
-                      color: forceBle
-                          ? _primaryBlue
-                          : (isWifi ? const Color(0xFF1E8E3E) : const Color(0xFF3A3A3C)),
+                      color: isWifi
+                          ? const Color(0xFF1E8E3E)
+                          : (bleMapEnabled && bleService.isConnected
+                              ? _primaryBlue
+                              : const Color(0xFF3A3A3C)),
                       fontSize: 11.5,
                       height: 1.35,
                     ),
@@ -875,21 +872,21 @@ class _BleScreenState extends State<BleScreen> with SingleTickerProviderStateMix
     );
   }
 
-  Future<void> _onForceBleStreamToggled(
+  Future<void> _onBleMapStreamToggled(
     BuildContext context,
     BleService bleService,
     bool enabled,
   ) async {
-    await bleService.setForceBleMapStream(enabled);
+    await bleService.setBleMapStreamEnabled(enabled);
     if (!context.mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
           enabled
-              ? 'Đã BẬT ép stream bản đồ qua BLE (tạm ngắt Wi-Fi stream).'
-              : 'Đã TẮT ép BLE — quay lại stream bản đồ qua Wi-Fi HD 30 FPS.',
+              ? 'Đã BẬT Stream map qua BLE (dự phòng khi mất Wi-Fi & phụ khi Wi-Fi khựng).'
+              : 'Đã TẮT Stream map Màn 3 qua BLE (mất Wi-Fi sẽ dẫn đường ở Màn 2).',
         ),
-        backgroundColor: enabled ? _primaryBlue : _successGreen,
+        backgroundColor: enabled ? _primaryBlue : _textPrimary,
       ),
     );
   }

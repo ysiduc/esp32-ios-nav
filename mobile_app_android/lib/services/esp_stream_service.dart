@@ -19,6 +19,8 @@ import 'navigation_manager.dart';
 import 'osm_road_guide_matcher.dart';
 import 'osm_vector_tile.dart';
 
+enum MapStreamRoute { wifi, bleFallback, bleWifiStallAssist, none }
+
 class EspStreamService extends ChangeNotifier
     with WidgetsBindingObserver
     implements EspOtaTransport {
@@ -196,13 +198,35 @@ class EspStreamService extends ChangeNotifier
   DateTime? _awaitingWsAckSince;
   NavigationManager? _listeningNavManager;
 
-  bool get isBleMapStreamActive => bleService.forceBleMapStream && bleService.isConnected;
+  bool get isBleMapStreamActive =>
+      bleService.isConnected &&
+      _tcpApSocket == null &&
+      _wsClients.isEmpty &&
+      (!(navManager?.isAnyNavActive ?? false) || bleService.bleMapStreamEnabled);
 
   String get activeStreamTransportLabel {
-    if (isBleMapStreamActive) return 'BLE Stream';
     if (_tcpApSocket != null) return 'Wi-Fi TCP';
     if (_wsClients.isNotEmpty) return 'Wi-Fi WS';
+    if (isBleMapStreamActive) return 'BLE Dự phòng';
     return 'Chờ kết nối';
+  }
+
+  @visibleForTesting
+  static MapStreamRoute selectMapStreamRoute({
+    required bool bleConnected,
+    required bool wifiSocketOpen,
+    required bool wifiStalled,
+    required bool isNav,
+    required bool bleMapStreamEnabled,
+  }) {
+    if (wifiSocketOpen && !wifiStalled) return MapStreamRoute.wifi;
+    if (!bleConnected) return wifiSocketOpen ? MapStreamRoute.wifi : MapStreamRoute.none;
+    if (wifiSocketOpen && wifiStalled) {
+      if (!isNav || bleMapStreamEnabled) return MapStreamRoute.bleWifiStallAssist;
+      return MapStreamRoute.wifi;
+    }
+    if (!isNav || bleMapStreamEnabled) return MapStreamRoute.bleFallback;
+    return MapStreamRoute.none;
   }
 
   void _attachNavListener(NavigationManager? nm) {
@@ -253,37 +277,25 @@ class EspStreamService extends ChangeNotifier
     }
     _lastBleConnected = nowConnected;
 
-    final nowForceBle = bleService.forceBleMapStream;
-    if (nowForceBle != _lastForceBleMapStream) {
-      _lastForceBleMapStream = nowForceBle;
-      _bleNavFullStreamInitialized = false;
-      _latestJpegBytes = null;
-      _navStateSyncedOnWifi = false;
-      if (nowForceBle) {
-        _apReconnectTimer?.cancel();
-        _apReconnectTimer = null;
-        if (_tcpApSocket != null) {
-          _closeTcpApSocket(_tcpApSocket!, notifyIfEmpty: true, scheduleReconnect: false, reason: 'switch to BLE');
-        }
-        if (_apSocket != null) {
-          try {
-            _apSocket!.close();
-          } catch (_) {}
-          _apSocket = null;
-        }
-        if (_isStreaming && !_suppressStreamForBleNav && !_externalWazeStreamActive) {
-          if (_streamTimer == null || !_streamTimer!.isActive) {
-            _startTimer();
-          }
-          scheduleMicrotask(_renderAndStreamHeadlessFrame);
-        }
-      } else {
+    final nowBleMapEnabled = bleService.bleMapStreamEnabled;
+    if (nowBleMapEnabled != _lastForceBleMapStream) {
+      _lastForceBleMapStream = nowBleMapEnabled;
+      final bool isNav = navManager?.isAnyNavActive ?? false;
+      final bool hasWifi = _tcpApSocket != null || _wsClients.isNotEmpty;
+      if (!nowBleMapEnabled) {
         bleService.setBleMapStreamSuppressingNavJson(false);
-        scheduleMicrotask(_tryConnectEspAp);
-        navManager?.sendPreviewPayloadToEsp32();
+        bleService.cancelActiveBleJpegTransfer();
+        _bleNavFullStreamInitialized = false;
+        if (!hasWifi && isNav) {
+          navManager?.sendPreviewPayloadToEsp32();
+        }
+      } else if (_isStreaming && !_suppressStreamForBleNav && !_externalWazeStreamActive && !hasWifi) {
+        if (_streamTimer == null || !_streamTimer!.isActive) {
+          _startTimer();
+        }
+        scheduleMicrotask(_renderAndStreamHeadlessFrame);
       }
       if (!_isDisposed) notifyListeners();
-      return;
     }
 
     final nowHotspotMode = bleService.hotspotModeEnabled;
@@ -296,8 +308,6 @@ class EspStreamService extends ChangeNotifier
 
     _lastHotspotMode = nowHotspotMode;
     _lastKnownStaIp = nowStaIp;
-
-    if (nowForceBle) return;
 
     final bool activeDiffersFromSta =
         normalizedActiveIp != null && normalizedActiveIp != nowStaIp;
@@ -648,7 +658,7 @@ class EspStreamService extends ChangeNotifier
       debugPrint('[Reverse TCP Server] Listening on 0.0.0.0:$espHotspotReverseTcpPort');
       server.listen(
         (Socket client) {
-          if (_isDisposed || bleService.forceBleMapStream || _externalWazeStreamActive) {
+          if (_isDisposed || _externalWazeStreamActive) {
             client.destroy();
             return;
           }
@@ -729,7 +739,7 @@ class EspStreamService extends ChangeNotifier
     if (!_isDisposed && notifyIfEmpty && _wsClients.isEmpty) {
       bleService.setHotspotDisconnected();
     }
-    if (!_isDisposed && scheduleReconnect && !_suppressStreamForBleNav && !bleService.forceBleMapStream && !_externalWazeStreamActive) {
+    if (!_isDisposed && scheduleReconnect && !_suppressStreamForBleNav && !_externalWazeStreamActive) {
       final now = DateTime.now();
       if (bleService.isConnected &&
           now.difference(_lastWifiQueryOnDropAt).inSeconds >= 4) {
@@ -739,7 +749,7 @@ class EspStreamService extends ChangeNotifier
       _apReconnectTimer?.cancel();
       _apReconnectTimer = Timer(const Duration(milliseconds: 250), () {
         _apReconnectTimer = null;
-        if (!_isDisposed && _tcpApSocket == null && !bleService.forceBleMapStream) {
+        if (!_isDisposed && _tcpApSocket == null) {
           unawaited(_tryConnectEspAp());
         }
       });
@@ -769,6 +779,9 @@ class EspStreamService extends ChangeNotifier
     _tcpDisconnectedAt = null;
     _lastDialErrorLogged = false;
     _consecutiveWifiErrors = 0;
+    _bleNavFullStreamInitialized = false;
+    bleService.cancelActiveBleJpegTransfer();
+    bleService.setBleMapStreamSuppressingNavJson(false);
     bleService.setHotspotConnected(normalizedDisplay, displayPort);
     bleService.logInfo(
       isReverseClient
@@ -796,8 +809,13 @@ class EspStreamService extends ChangeNotifier
           rxChunk: chunk,
         );
         _awaitingTcpAckSince = _tcpInFlightFrames > 0 ? DateTime.now() : null;
-        if (receivedAck && !_isDisposed && _isStreaming && !_isCapturing) {
-          scheduleMicrotask(_renderAndStreamHeadlessFrame);
+        if (receivedAck) {
+          bleService.cancelActiveBleJpegTransfer();
+          bleService.setBleMapStreamSuppressingNavJson(false);
+          _bleNavFullStreamInitialized = false;
+          if (!_isDisposed && _isStreaming && !_isCapturing) {
+            scheduleMicrotask(_renderAndStreamHeadlessFrame);
+          }
         }
       },
       onDone: () => _closeTcpApSocket(sock, notifyIfEmpty: true, scheduleReconnect: true, reason: 'peer closed (EOF)'),
@@ -870,7 +888,6 @@ class EspStreamService extends ChangeNotifier
     _ensureServersListening();
     if (_isDisposed ||
         _externalWazeStreamActive ||
-        bleService.forceBleMapStream ||
         _tcpApSocket != null ||
         _apSocket != null ||
         _apConnecting) {
@@ -995,7 +1012,7 @@ class EspStreamService extends ChangeNotifier
 
   /// Register a WebSocket peer (either iPhone-hosted server client or ESP32 connection)
   void _registerWsClient(WebSocket socket, {String? remoteIp}) {
-    if (bleService.forceBleMapStream || _externalWazeStreamActive) {
+    if (_externalWazeStreamActive) {
       unawaited(socket.close());
       return;
     }
@@ -1003,6 +1020,9 @@ class EspStreamService extends ChangeNotifier
     _wsReadyForNextFrame = true;
     _awaitingWsAckSince = null;
     _navStateSyncedOnWifi = false;
+    _bleNavFullStreamInitialized = false;
+    bleService.cancelActiveBleJpegTransfer();
+    bleService.setBleMapStreamSuppressingNavJson(false);
     final ip = (remoteIp != null && remoteIp.isNotEmpty)
         ? (normalizeIpAddress(remoteIp) ?? remoteIp)
         : (identical(socket, _apSocket)
@@ -1049,6 +1069,9 @@ class EspStreamService extends ChangeNotifier
         if (msg == 'K' || msg == 'ACK' || msg.contains('K')) {
           _wsReadyForNextFrame = true;
           _awaitingWsAckSince = null;
+          bleService.cancelActiveBleJpegTransfer();
+          bleService.setBleMapStreamSuppressingNavJson(false);
+          _bleNavFullStreamInitialized = false;
           if (!_isDisposed && _isStreaming && !_isCapturing) {
             scheduleMicrotask(_renderAndStreamHeadlessFrame);
           }
@@ -1099,9 +1122,7 @@ class EspStreamService extends ChangeNotifier
     if (state == AppLifecycleState.resumed) {
       _isForeground = true;
       _ensureServersListening();
-      if (!bleService.forceBleMapStream) {
-        _tryConnectEspAp();
-      }
+      _tryConnectEspAp();
       if (_isStreaming && !_suppressStreamForBleNav) {
         _startTimer();
       }
@@ -1540,7 +1561,10 @@ class EspStreamService extends ChangeNotifier
         };
         var res = await _locationChannel.invokeMethod<Uint8List>('compressRgbaToJpeg', args);
         if (res != null && res.length > maxBytes) {
-          for (final fallbackQ in const [0.78, 0.70, 0.62, 0.54, 0.46, 0.38, 0.30, 0.22]) {
+          final List<double> ladder = maxBytes <= 10500
+              ? const [0.52, 0.44, 0.36, 0.28, 0.22, 0.18, 0.14, 0.10]
+              : const [0.78, 0.70, 0.62, 0.54, 0.46, 0.38, 0.30, 0.22];
+          for (final fallbackQ in ladder) {
             if ((quality / 100.0) <= fallbackQ) continue;
             args['quality'] = fallbackQ;
             res = await _locationChannel.invokeMethod<Uint8List>('compressRgbaToJpeg', args);
@@ -1560,7 +1584,10 @@ class EspStreamService extends ChangeNotifier
     );
     var jpg = Uint8List.fromList(img.encodeJpg(imgImage, quality: quality));
     if (jpg.length > maxBytes) {
-      for (final fallbackQ in const [78, 70, 62, 54, 46, 38, 30, 22]) {
+      final List<int> ladder = maxBytes <= 10500
+          ? const [52, 44, 36, 28, 22, 18, 14, 10]
+          : const [78, 70, 62, 54, 46, 38, 30, 22];
+      for (final fallbackQ in ladder) {
         if (quality <= fallbackQ) continue;
         jpg = Uint8List.fromList(img.encodeJpg(imgImage, quality: fallbackQ));
         if (jpg.length <= maxBytes) break;
@@ -1590,7 +1617,7 @@ class EspStreamService extends ChangeNotifier
     }
     bleService.logInfo('Wi-Fi WS đóng ($reason) -> kết nối lại...');
     bleService.setHotspotDisconnected();
-    if (!_isDisposed && !_suppressStreamForBleNav && !bleService.forceBleMapStream && !_externalWazeStreamActive) {
+    if (!_isDisposed && !_suppressStreamForBleNav && !_externalWazeStreamActive) {
       _apReconnectTimer?.cancel();
       _apReconnectTimer = Timer(const Duration(milliseconds: 250), () {
         _apReconnectTimer = null;
@@ -1602,12 +1629,18 @@ class EspStreamService extends ChangeNotifier
     if (!_isDisposed) notifyListeners();
   }
 
-  Future<void> _dispatchBleMapFrame(Uint8List jpegBytes, {required bool isNav}) async {
-    if (!bleService.isConnected || !bleService.forceBleMapStream || _otaModeActive) return;
-    if (isNav && !_bleNavFullStreamInitialized) {
+  Future<void> _dispatchBleMapFrame(
+    Uint8List jpegBytes, {
+    required bool isNav,
+    required bool isAssist,
+  }) async {
+    if (!bleService.isConnected || _otaModeActive) return;
+    if (isNav && !bleService.bleMapStreamEnabled) return;
+    if (isNav && !_bleNavFullStreamInitialized && !isAssist) {
       await bleService.sendRawJson('{"nav":1,"song":".","artist":""}');
       bleService.setBleMapStreamSuppressingNavJson(true);
       _bleNavFullStreamInitialized = true;
+      await Future<void>.delayed(const Duration(milliseconds: 40));
     } else if (!isNav && _bleNavFullStreamInitialized) {
       bleService.setBleMapStreamSuppressingNavJson(false);
       _bleNavFullStreamInitialized = false;
@@ -1615,7 +1648,24 @@ class EspStreamService extends ChangeNotifier
       await bleService.sendRawJson('{"nav":0}');
     }
     _lastBleFrameSentAt = DateTime.now();
-    unawaited(bleService.sendJpegFrameOverBle(jpegBytes));
+    unawaited(
+      bleService.sendJpegFrameOverBle(jpegBytes).then((sent) {
+        if (sent) {
+          _lastBleFrameSentAt = DateTime.now();
+        }
+        if (!_isDisposed &&
+            _isStreaming &&
+            !_isCapturing &&
+            !_suppressStreamForBleNav &&
+            !_externalWazeStreamActive &&
+            bleService.isConnected &&
+            (_tcpApSocket == null && _wsClients.isEmpty) &&
+            isNav &&
+            bleService.bleMapStreamEnabled) {
+          scheduleMicrotask(_renderAndStreamHeadlessFrame);
+        }
+      }),
+    );
   }
 
   /// Render 144x224 (Standby) or 320x216 (Active Navigation) Real Street Map & Stream with Zero-Lag Flow Control
@@ -1630,28 +1680,47 @@ class EspStreamService extends ChangeNotifier
       return;
     }
 
-    final bool forceBle = bleService.forceBleMapStream;
-    final bool isNav = navManager?.isAnyNavActive ?? false;
+    final DateTime nowCheck = DateTime.now();
+    if (bleService.isConnected &&
+        _tcpApSocket == null &&
+        _wsClients.isNotEmpty &&
+        _awaitingWsAckSince != null &&
+        nowCheck.difference(_awaitingWsAckSince!).inMilliseconds >= 4500) {
+      _closeStaleWsClients('WS ACK timeout 4.5s');
+    }
 
-    if (forceBle) {
-      if (bleService.isConnected) {
-        if (bleService.isSendingBleJpeg) return;
-        final minBleIntervalMs = isNav ? 450 : 750;
-        if (DateTime.now().difference(_lastBleFrameSentAt).inMilliseconds < minBleIntervalMs) {
-          return;
-        }
-      } else if (DateTime.now().difference(_lastBleFrameSentAt).inMilliseconds < 330) {
+    final bool isNav = navManager?.isAnyNavActive ?? false;
+    final bool wifiSocketOpen = _tcpApSocket != null || _wsClients.isNotEmpty;
+    final bool tcpStalled = _tcpApSocket != null &&
+        _awaitingTcpAckSince != null &&
+        nowCheck.difference(_awaitingTcpAckSince!).inMilliseconds >= 1400;
+    final bool wsStalled = _tcpApSocket == null &&
+        _wsClients.isNotEmpty &&
+        _awaitingWsAckSince != null &&
+        nowCheck.difference(_awaitingWsAckSince!).inMilliseconds >= 1400;
+    final bool wifiStalled = tcpStalled || wsStalled;
+
+    final MapStreamRoute route = selectMapStreamRoute(
+      bleConnected: bleService.isConnected,
+      wifiSocketOpen: wifiSocketOpen,
+      wifiStalled: wifiStalled,
+      isNav: isNav,
+      bleMapStreamEnabled: bleService.bleMapStreamEnabled,
+    );
+
+    if (route == MapStreamRoute.none) {
+      bleService.setBleMapStreamSuppressingNavJson(false);
+      if (!_isForeground) return;
+      if (nowCheck.difference(_lastBleFrameSentAt).inMilliseconds < 330) return;
+    } else if (route == MapStreamRoute.bleFallback || route == MapStreamRoute.bleWifiStallAssist) {
+      if (bleService.isSendingBleJpeg) return;
+      final int minBleIntervalMs = route == MapStreamRoute.bleWifiStallAssist
+          ? 450
+          : (isNav ? 90 : 900);
+      if (nowCheck.difference(_lastBleFrameSentAt).inMilliseconds < minBleIntervalMs) {
         return;
       }
     } else {
-      if (bleService.isConnected &&
-          _tcpApSocket == null &&
-          _wsClients.isNotEmpty &&
-          _awaitingWsAckSince != null &&
-          DateTime.now().difference(_awaitingWsAckSince!).inMilliseconds >= 4500) {
-        _closeStaleWsClients('WS ACK timeout 4.5s');
-      }
-
       final staleAckTimeoutMs = selectTcpInFlightTimeoutMs(
         hotspotMode: _isHotspotTransportActive,
       );
@@ -1659,7 +1728,7 @@ class EspStreamService extends ChangeNotifier
           _tcpApSocket != null &&
           !canSendNextTcpFrame(
             inFlight: _tcpInFlightFrames,
-            elapsedSinceLastSendMs: DateTime.now().difference(_lastTcpSendTime).inMilliseconds,
+            elapsedSinceLastSendMs: nowCheck.difference(_lastTcpSendTime).inMilliseconds,
             staleAckTimeoutMs: staleAckTimeoutMs,
           )) {
         return;
@@ -1668,17 +1737,21 @@ class EspStreamService extends ChangeNotifier
           _tcpApSocket == null &&
           _wsClients.isNotEmpty &&
           !_wsReadyForNextFrame &&
-          DateTime.now().difference(_lastWsSendTime).inMilliseconds < 650) {
+          nowCheck.difference(_lastWsSendTime).inMilliseconds < 650) {
         return;
       }
     }
     _isCapturing = true;
 
     try {
+      final bool useBleBudget =
+          route == MapStreamRoute.bleFallback || route == MapStreamRoute.bleWifiStallAssist;
       final int w = isNav ? 320 : 144;
       final int h = isNav ? 216 : 224;
-      final int? maxBytesOverride = forceBle ? (isNav ? 13500 : 7500) : null;
-      final int? initialQualityOverride = forceBle ? (isNav ? 58 : 68) : null;
+      final int? maxBytesOverride =
+          useBleBudget ? bleService.bleMaxJpegBytes(isNav: isNav) : null;
+      final int? initialQualityOverride =
+          useBleBudget ? (isNav ? 48 : 58) : null;
 
       final userPos = navManager?.currentLocation ?? const LatLng(20.9832, 105.8425);
       final double heading = navManager?.effectiveHeading ?? navManager?.currentHeading ?? 0.0;
@@ -1767,18 +1840,22 @@ class EspStreamService extends ChangeNotifier
         notifyListeners();
       }
 
-      // 3. Transmit over BLE (if forced) or Wi-Fi ONLY while BLE is actively connected
+      // 3. Dispatch on primary Wi-Fi or BLE fallback/stall-assist (keeps Màn 1 undisturbed when BLE disconnected)
       if (bleService.isConnected) {
-        if (forceBle) {
-          await _dispatchBleMapFrame(jpegBytes, isNav: isNav);
-        } else {
+        if (route == MapStreamRoute.bleFallback || route == MapStreamRoute.bleWifiStallAssist) {
+          await _dispatchBleMapFrame(
+            jpegBytes,
+            isNav: isNav,
+            isAssist: route == MapStreamRoute.bleWifiStallAssist,
+          );
+        } else if (route == MapStreamRoute.wifi) {
           _dispatchTransmission(jpegBytes);
           if (isNav && !_navStateSyncedOnWifi && (_tcpApSocket != null || _wsClients.isNotEmpty)) {
             broadcastTelemetry('{"nav":1}');
             _navStateSyncedOnWifi = true;
           }
         }
-      } else if (forceBle) {
+      } else if (route == MapStreamRoute.none) {
         _lastBleFrameSentAt = now;
       }
     } catch (e) {
@@ -2582,7 +2659,10 @@ class EspStreamService extends ChangeNotifier
       final maxBytes = maxBytesOverride ?? _maxJpegFrameBytes;
       var jpg = Uint8List.fromList(img.encodeJpg(frame, quality: targetQuality));
       if (jpg.length > maxBytes) {
-        for (final q in const [66, 60, 54, 46, 38, 30, 22]) {
+        final List<int> ladder = maxBytes <= 10500
+            ? const [52, 44, 36, 28, 22, 18, 14, 10]
+            : const [66, 60, 54, 46, 38, 30, 22];
+        for (final q in ladder) {
           if (targetQuality <= q) continue;
           jpg = Uint8List.fromList(img.encodeJpg(frame, quality: q));
           if (jpg.length <= maxBytes) break;
@@ -2625,7 +2705,7 @@ class EspStreamService extends ChangeNotifier
   }
 
   void _dispatchTransmission(Uint8List jpegBytes) {
-    if (_otaModeActive || bleService.forceBleMapStream) return;
+    if (_otaModeActive) return;
     final now = DateTime.now();
 
     // 1. Primary Raw TCP Stream (SoftAP 8081 or Hotspot 8081/8082) -> Bounded 2-frame pipeline via 'K' ACK

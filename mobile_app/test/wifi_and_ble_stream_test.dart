@@ -64,23 +64,34 @@ void main() {
       ble.dispose();
     });
 
-    test('keeps 320x216 Màn 3 frame within <= 13500 B when BLE budget is forced', () async {
+    test('keeps 320x216 Màn 3 frame within <= 6800 B (MTU 185) and <= 9500 B (MTU 512) for smooth BLE', () async {
       final ble = BleService();
       final stream = EspStreamService(bleService: ble);
       final rgba = buildDense320x216Rgba();
 
-      final jpg = await stream.debugCompressRgbaToJpeg(
+      final jpg512 = await stream.debugCompressRgbaToJpeg(
         rgba,
         320,
         216,
-        quality: 58,
-        maxBytesOverride: 13500,
+        quality: 48,
+        maxBytesOverride: BleService.computeBleMaxJpegBytes(mtu: 512, isNav: true),
       );
-      expect(jpg, isNotNull);
-      expect(jpg!.length, greaterThan(0));
-      expect(jpg.length, lessThanOrEqualTo(13500));
-      expect(jpg[0], 0xFF);
-      expect(jpg[1], 0xD8);
+      expect(jpg512, isNotNull);
+      expect(jpg512!.length, greaterThan(0));
+      expect(jpg512.length, lessThanOrEqualTo(9500));
+
+      final jpg185 = await stream.debugCompressRgbaToJpeg(
+        rgba,
+        320,
+        216,
+        quality: 48,
+        maxBytesOverride: BleService.computeBleMaxJpegBytes(mtu: 185, isNav: true),
+      );
+      expect(jpg185, isNotNull);
+      expect(jpg185!.length, greaterThan(0));
+      expect(jpg185.length, lessThanOrEqualTo(6800));
+      expect(jpg185[0], 0xFF);
+      expect(jpg185[1], 0xD8);
 
       stream.dispose();
       ble.dispose();
@@ -228,6 +239,89 @@ void main() {
           maxPayloadPerChunk: 20, // 300 chunks > 255
         ),
         isEmpty,
+      );
+    });
+
+    test('computeBleChunkPayloadSize & computeBleMaxJpegBytes scale with negotiated MTU', () {
+      expect(BleService.computeBleChunkPayloadSize(512), 495);
+      expect(BleService.computeBleChunkPayloadSize(185), 177);
+      expect(BleService.computeBleChunkPayloadSize(23), 177);
+      expect(BleService.computeBleMaxJpegBytes(mtu: 512, isNav: true), 9500);
+      expect(BleService.computeBleMaxJpegBytes(mtu: 185, isNav: true), 6800);
+      expect(BleService.computeBleMaxJpegBytes(mtu: 512, isNav: false), 6000);
+    });
+
+    test('selectMapStreamRoute prioritizes Wi-Fi and falls back / assists via BLE cleanly', () {
+      // 1. Healthy Wi-Fi always wins even when BLE map toggle is ON
+      expect(
+        EspStreamService.selectMapStreamRoute(
+          bleConnected: true,
+          wifiSocketOpen: true,
+          wifiStalled: false,
+          isNav: true,
+          bleMapStreamEnabled: true,
+        ),
+        MapStreamRoute.wifi,
+      );
+
+      // 2. Wi-Fi stalled 1-2s -> BLE assist on Màn 3 when toggle is ON
+      expect(
+        EspStreamService.selectMapStreamRoute(
+          bleConnected: true,
+          wifiSocketOpen: true,
+          wifiStalled: true,
+          isNav: true,
+          bleMapStreamEnabled: true,
+        ),
+        MapStreamRoute.bleWifiStallAssist,
+      );
+
+      // 3. Wi-Fi stalled 1-2s on Màn 3 when toggle is OFF -> stay on Wi-Fi/Màn 2 fallback
+      expect(
+        EspStreamService.selectMapStreamRoute(
+          bleConnected: true,
+          wifiSocketOpen: true,
+          wifiStalled: true,
+          isNav: true,
+          bleMapStreamEnabled: false,
+        ),
+        MapStreamRoute.wifi,
+      );
+
+      // 4. No Wi-Fi on Màn 3 with toggle ON -> stream Màn 3 map via BLE
+      expect(
+        EspStreamService.selectMapStreamRoute(
+          bleConnected: true,
+          wifiSocketOpen: false,
+          wifiStalled: false,
+          isNav: true,
+          bleMapStreamEnabled: true,
+        ),
+        MapStreamRoute.bleFallback,
+      );
+
+      // 5. No Wi-Fi on Màn 3 with toggle OFF -> none (stays Màn 2 navigation UI)
+      expect(
+        EspStreamService.selectMapStreamRoute(
+          bleConnected: true,
+          wifiSocketOpen: false,
+          wifiStalled: false,
+          isNav: true,
+          bleMapStreamEnabled: false,
+        ),
+        MapStreamRoute.none,
+      );
+
+      // 6. No Wi-Fi on Màn 2 -> still allows compact minimap over BLE
+      expect(
+        EspStreamService.selectMapStreamRoute(
+          bleConnected: true,
+          wifiSocketOpen: false,
+          wifiStalled: false,
+          isNav: false,
+          bleMapStreamEnabled: false,
+        ),
+        MapStreamRoute.bleFallback,
       );
     });
 

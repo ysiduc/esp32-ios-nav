@@ -75,6 +75,7 @@ class BleService extends ChangeNotifier {
   bool _suppressNavJsonForBleStream = false;
   int? _lastSentBatteryLevel;
   bool _isSendingBleJpeg = false;
+  bool _cancelBleJpegRequested = false;
   int _bleJpegFrameSeq = 0;
   String _customBleName = 'Hoa hướng dương';
   String _wifiSsid = 'Hoa hướng dương';
@@ -110,6 +111,7 @@ class BleService extends ChangeNotifier {
   bool? get espReportedTcpConnected => _espReportedTcpConnected;
   bool get isHotspotRecoveryInFlight => _hotspotRecoveryInFlight;
   bool get forceBleMapStream => _forceBleMapStream;
+  bool get bleMapStreamEnabled => _forceBleMapStream;
   bool get isBleMapStreamSuppressingNavJson => _suppressNavJsonForBleStream;
   bool get isSendingBleJpeg => _isSendingBleJpeg;
   String get wifiSsid => _wifiSsid;
@@ -268,17 +270,21 @@ class BleService extends ChangeNotifier {
     });
   }
 
-  /// Toggles forcing map frame transmission over BLE (0xAA 0xBB chunked JPEG).
+  /// Toggles allowing Màn 3 map streaming over BLE when Wi-Fi is unavailable or stalled.
+  Future<void> setBleMapStreamEnabled(bool enabled) => setForceBleMapStream(enabled);
+
+  /// Toggles allowing Màn 3 map streaming over BLE when Wi-Fi is unavailable or stalled.
   Future<void> setForceBleMapStream(bool enabled) async {
     if (_forceBleMapStream == enabled) return;
     _forceBleMapStream = enabled;
     if (!enabled) {
       _suppressNavJsonForBleStream = false;
+      _cancelBleJpegRequested = true;
     }
     _addLog(
       enabled
-          ? 'Đã BẬT chế độ ép stream bản đồ qua BLE'
-          : 'Đã TẮT chế độ ép stream BLE (ưu tiên Wi-Fi HD)',
+          ? 'Đã BẬT Stream map qua BLE (dự phòng mất Wi-Fi & phụ khi Wi-Fi khựng)'
+          : 'Đã TẮT Stream map Màn 3 qua BLE (mất Wi-Fi sẽ dẫn đường Màn 2)',
       isTx: true,
     );
     notifyListeners();
@@ -286,6 +292,13 @@ class BleService extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('esp_force_ble_map_stream', enabled);
     } catch (_) {}
+  }
+
+  /// Requests any in-flight BLE JPEG transfer to abort immediately (e.g. Wi-Fi recovered).
+  void cancelActiveBleJpegTransfer() {
+    if (_isSendingBleJpeg) {
+      _cancelBleJpegRequested = true;
+    }
   }
 
   /// Suppresses periodic Màn 2 BLE JSON payloads while Màn 3 BLE map streaming is active
@@ -901,11 +914,29 @@ class BleService extends ChangeNotifier {
     }
   }
 
-  /// Safe BLE packet payload size calculated from iOS CoreBluetooth ATT MTU (max 185 -> payload max 180)
+  /// Safe BLE packet payload size calculated from negotiated ATT MTU (matches WazexSunflower up to 495 B).
   int get currentMtu => _connectedDevice?.mtuNow ?? 185;
   int get safeChunkSize => (currentMtu > 23 ? (currentMtu - 5).clamp(20, 180) : 175);
-  int get bleImageChunkPayloadSize =>
-      ((currentMtu > 23 ? (currentMtu - 3).clamp(25, 240) : 180) - 5).clamp(20, 235);
+
+  @visibleForTesting
+  static int computeBleChunkPayloadSize(int mtu) =>
+      mtu > 23 ? (mtu - 8).clamp(15, 495) : 177;
+
+  int get bleImageChunkPayloadSize => computeBleChunkPayloadSize(currentMtu);
+
+  /// Target JPEG size budget tuned for smooth BLE transfer (lower bitrate / blurrier at small MTU).
+  @visibleForTesting
+  static int computeBleMaxJpegBytes({required int mtu, required bool isNav}) {
+    final payload = computeBleChunkPayloadSize(mtu);
+    final maxByChunks = payload * 255;
+    final target = mtu >= 247
+        ? (isNav ? 9500 : 6000)
+        : (mtu >= 185 ? (isNav ? 6800 : 5000) : (isNav ? 4500 : 3500));
+    return target < maxByChunks ? target : maxByChunks;
+  }
+
+  int bleMaxJpegBytes({required bool isNav}) =>
+      computeBleMaxJpegBytes(mtu: currentMtu, isNav: isNav);
 
   /// Encodes a JPEG frame into firmware 0xAA 0xBB chunked BLE packets:
   /// `[0xAA, 0xBB, frameId, totalChunks, chunkIdx, ...payload]`.
@@ -940,7 +971,7 @@ class BleService extends ChangeNotifier {
     return packets;
   }
 
-  /// Sends a JPEG map frame over BLE GATT using 0xAA 0xBB chunking (WazexSunflower protocol).
+  /// Sends a JPEG map frame over BLE GATT using high-speed 0xAA 0xBB chunking (WazexSunflower protocol).
   Future<bool> sendJpegFrameOverBle(Uint8List jpegBytes) async {
     if (!_isConnected || _writeCharacteristic == null || _isSendingBleJpeg) {
       return false;
@@ -957,24 +988,30 @@ class BleService extends ChangeNotifier {
     }
     _bleJpegFrameSeq = (_bleJpegFrameSeq + 1) & 0xFF;
     _isSendingBleJpeg = true;
+    _cancelBleJpegRequested = false;
     final useWithoutResponse = _writeCharacteristic!.properties.writeWithoutResponse;
-    final pacingMs = payloadMax >= 160 ? 3 : 5;
+    final mtu = currentMtu;
     try {
       for (var i = 0; i < packets.length; i++) {
         final char = _writeCharacteristic;
-        if (!_isConnected || char == null) return false;
+        if (!_isConnected || char == null || _cancelBleJpegRequested) return false;
         await char.write(packets[i], withoutResponse: useWithoutResponse);
         _lastTxTime = DateTime.now();
         if (i + 1 < packets.length) {
-          await Future<void>.delayed(Duration(milliseconds: pacingMs));
+          if (mtu < 185 && useWithoutResponse) {
+            await Future<void>.delayed(const Duration(milliseconds: 1));
+          } else if (i % 12 == 11) {
+            await Future<void>.delayed(Duration.zero);
+          }
         }
       }
-      return true;
+      return !_cancelBleJpegRequested;
     } catch (e) {
       _addLog('Lỗi gửi map BLE: $e', isError: true);
       return false;
     } finally {
       _isSendingBleJpeg = false;
+      _cancelBleJpegRequested = false;
     }
   }
 
