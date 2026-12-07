@@ -10,7 +10,7 @@ on:
 jobs:
   build-flutter-ios:
     name: Compile Flutter iOS IPA
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
 
     steps:
@@ -29,9 +29,9 @@ jobs:
           path: |
             mobile_app/ios/Pods
             ~/.cocoapods
-          key: cocoapods-${{ hashFiles('mobile_app/ios/Podfile.lock') }}
+          key: cocoapods-${{ runner.arch }}-${{ hashFiles('mobile_app/ios/Podfile.lock') }}
           restore-keys: |
-            cocoapods-
+            cocoapods-${{ runner.arch }}-
 
       - name: 4. Flutter pub get
         working-directory: mobile_app
