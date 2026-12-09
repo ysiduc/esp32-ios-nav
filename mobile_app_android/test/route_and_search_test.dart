@@ -3,8 +3,16 @@ import 'package:latlong2/latlong.dart';
 import 'package:mobile_app/models/esp_payload.dart';
 import 'package:mobile_app/models/route_model.dart';
 import 'package:mobile_app/services/search_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    SearchService.resetRecentSearchesCacheForTest();
+  });
+
   group('Route & Search Model Tests', () {
     test('MapPlace distance calculation and formatting', () {
       final place = MapPlace(
@@ -60,16 +68,49 @@ void main() {
       expect(SearchService.removeDiacritics('Định Công'), 'Dinh Cong');
     });
 
-    test('SearchService recent searches storage', () {
+    test('SearchService recent searches storage & persistence across restart', () async {
       final searchService = SearchService();
+      await searchService.loadRecentSearches(force: true);
+      expect(searchService.recentSearches, isEmpty);
+
       final p1 = MapPlace(
         name: 'Số 96 Định Công',
         displayName: '96 Phố Định Công, Hà Nội',
         coordinate: const LatLng(20.9848, 105.8385),
+        placeId: 'place_96',
+      );
+      final p2 = MapPlace(
+        name: 'Chợ Đồng Xuân',
+        displayName: 'Đồng Xuân, Hoàn Kiếm, Hà Nội',
+        coordinate: const LatLng(21.0381, 105.8496),
       );
 
-      searchService.addRecentSearch(p1);
+      await searchService.addRecentSearch(p1);
+      await searchService.addRecentSearch(p2);
+      expect(searchService.recentSearches.first.name, 'Chợ Đồng Xuân');
+      expect(searchService.recentSearches.length, 2);
+
+      await searchService.addRecentSearch(p1);
+      expect(searchService.recentSearches.length, 2);
       expect(searchService.recentSearches.first.name, 'Số 96 Định Công');
+
+      SearchService.resetRecentSearchesCacheForTest();
+      expect(searchService.recentSearches, isEmpty);
+
+      final reloadedService = SearchService();
+      await reloadedService.loadRecentSearches();
+      expect(reloadedService.recentSearches.length, 2);
+      expect(reloadedService.recentSearches.first.name, 'Số 96 Định Công');
+      expect(reloadedService.recentSearches.first.placeId, 'place_96');
+
+      await reloadedService.removeRecentSearch(p1);
+      expect(reloadedService.recentSearches.length, 1);
+      expect(reloadedService.recentSearches.first.name, 'Chợ Đồng Xuân');
+
+      await reloadedService.clearRecentSearches();
+      SearchService.resetRecentSearchesCacheForTest();
+      await SearchService().loadRecentSearches();
+      expect(SearchService().recentSearches, isEmpty);
     });
 
     test('QuickSearchCategory definitions', () {

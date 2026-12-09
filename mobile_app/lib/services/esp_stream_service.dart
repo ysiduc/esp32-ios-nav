@@ -188,10 +188,22 @@ class EspStreamService extends ChangeNotifier
   bool _bleNavFullStreamInitialized = false;
   DateTime _lastBleFrameSentAt = DateTime.fromMillisecondsSinceEpoch(0);
   bool _latestFrameIsNav = false;
+  bool _latestFrameIsHalfRes = false;
   bool _lastObservedNavState = false;
   bool _navStateSyncedOnWifi = false;
   DateTime _lastRenderErrorLogAt = DateTime.fromMillisecondsSinceEpoch(0);
   NavigationManager? _listeningNavManager;
+
+  @visibleForTesting
+  static ({int width, int height}) selectBleOutputSize({
+    required bool isNav,
+    required bool espSupportsBleScale,
+  }) {
+    if (espSupportsBleScale) {
+      return isNav ? (width: 160, height: 108) : (width: 72, height: 112);
+    }
+    return isNav ? (width: 320, height: 216) : (width: 144, height: 224);
+  }
 
   bool get isBleMapStreamActive =>
       bleService.isConnected &&
@@ -238,6 +250,7 @@ class EspStreamService extends ChangeNotifier
     _lastObservedNavState = nowNav;
     _latestJpegBytes = null;
     _latestFrameIsNav = nowNav;
+    _latestFrameIsHalfRes = false;
     _navStateSyncedOnWifi = false;
     _tcpInFlightFrames = 0;
     _wsReadyForNextFrame = true;
@@ -757,7 +770,7 @@ class EspStreamService extends ChangeNotifier
     });
 
     final bool currentNav = navManager?.isNavigating ?? false;
-    if (_latestJpegBytes != null && _latestFrameIsNav == currentNav) {
+    if (_latestJpegBytes != null && _latestFrameIsNav == currentNav && !_latestFrameIsHalfRes) {
       _sendPacketOverTcpAp(sock, _latestJpegBytes!);
     }
     broadcastTelemetry(currentNav ? '{"nav":1}' : '{"nav":0}');
@@ -884,7 +897,7 @@ class EspStreamService extends ChangeNotifier
                     : '172.20.10.1')));
     bleService.setHotspotConnected(ip, 8080);
     final bool currentNav = navManager?.isNavigating ?? false;
-    if (_latestJpegBytes != null && _latestFrameIsNav == currentNav) {
+    if (_latestJpegBytes != null && _latestFrameIsNav == currentNav && !_latestFrameIsHalfRes) {
       try {
         _awaitingWsAckSince = DateTime.now();
         _lastWsSendTime = _awaitingWsAckSince!;
@@ -1137,6 +1150,8 @@ class EspStreamService extends ChangeNotifier
     int h, {
     int quality = 86,
     int? maxBytesOverride,
+    int? outputWidth,
+    int? outputHeight,
   }) =>
       _compressRgbaToJpeg(
         rawBytes,
@@ -1144,6 +1159,8 @@ class EspStreamService extends ChangeNotifier
         h,
         quality: quality,
         maxBytesOverride: maxBytesOverride,
+        outputWidth: outputWidth,
+        outputHeight: outputHeight,
       );
 
   /// Hardware-accelerated RGBA-to-JPEG encoding on iOS (with pure-Dart fallback)
@@ -1153,11 +1170,18 @@ class EspStreamService extends ChangeNotifier
     int h, {
     int quality = 86,
     int? maxBytesOverride,
+    int? outputWidth,
+    int? outputHeight,
     Map<String, dynamic>? hud,
     List<Map<String, dynamic>>? roadLabels,
     bool isDark = false,
   }) async {
     final maxBytes = maxBytesOverride ?? _maxJpegFrameBytes;
+    final bool needsResize = outputWidth != null &&
+        outputHeight != null &&
+        outputWidth > 0 &&
+        outputHeight > 0 &&
+        (outputWidth != w || outputHeight != h);
     if (Platform.isIOS) {
       try {
         final args = <String, dynamic>{
@@ -1165,15 +1189,20 @@ class EspStreamService extends ChangeNotifier
           'width': w,
           'height': h,
           'quality': quality / 100.0,
+          'maxBytes': maxBytes,
           'isDark': isDark,
+          if (needsResize) 'outputWidth': outputWidth,
+          if (needsResize) 'outputHeight': outputHeight,
           if (hud != null) 'hud': hud,
           if (roadLabels != null && roadLabels.isNotEmpty) 'roadLabels': roadLabels,
         };
         var res = await _locationChannel.invokeMethod<Uint8List>('compressRgbaToJpeg', args);
         if (res != null && res.length > maxBytes) {
-          final List<double> ladder = maxBytes <= 10500
-              ? const [0.52, 0.44, 0.36, 0.28, 0.22, 0.18, 0.14, 0.10]
-              : const [0.78, 0.70, 0.62, 0.54, 0.46, 0.38, 0.30, 0.22];
+          final List<double> ladder = maxBytes <= 4000
+              ? const [0.34, 0.28, 0.24, 0.20, 0.16, 0.12]
+              : (maxBytes <= 10500
+                  ? const [0.52, 0.44, 0.36, 0.28, 0.22, 0.18, 0.14, 0.10]
+                  : const [0.78, 0.70, 0.62, 0.54, 0.46, 0.38, 0.30, 0.22]);
           for (final fallbackQ in ladder) {
             if ((quality / 100.0) <= fallbackQ) continue;
             args['quality'] = fallbackQ;
@@ -1186,17 +1215,27 @@ class EspStreamService extends ChangeNotifier
         }
       } catch (_) {}
     }
-    final imgImage = img.Image.fromBytes(
+    var imgImage = img.Image.fromBytes(
       width: w,
       height: h,
       bytes: rawBytes.buffer,
       order: img.ChannelOrder.rgba,
     );
+    if (needsResize) {
+      imgImage = img.copyResize(
+        imgImage,
+        width: outputWidth,
+        height: outputHeight,
+        interpolation: img.Interpolation.linear,
+      );
+    }
     var jpg = Uint8List.fromList(img.encodeJpg(imgImage, quality: quality));
     if (jpg.length > maxBytes) {
-      final List<int> ladder = maxBytes <= 10500
-          ? const [52, 44, 36, 28, 22, 18, 14, 10]
-          : const [78, 70, 62, 54, 46, 38, 30, 22];
+      final List<int> ladder = maxBytes <= 4000
+          ? const [34, 28, 24, 20, 16, 12]
+          : (maxBytes <= 10500
+              ? const [52, 44, 36, 28, 22, 18, 14, 10]
+              : const [78, 70, 62, 54, 46, 38, 30, 22]);
       for (final fallbackQ in ladder) {
         if (quality <= fallbackQ) continue;
         jpg = Uint8List.fromList(img.encodeJpg(imgImage, quality: fallbackQ));
@@ -1258,18 +1297,18 @@ class EspStreamService extends ChangeNotifier
       await bleService.sendRawJson('{"nav":0}');
     }
     _lastBleFrameSentAt = DateTime.now();
+    final bool shouldChainImmediately =
+        (isNav && bleService.bleMapStreamEnabled) ||
+        (!isNav && bleService.espSupportsBleScale);
     unawaited(
       bleService.sendJpegFrameOverBle(jpegBytes).then((sent) {
-        if (sent) {
-          _lastBleFrameSentAt = DateTime.now();
-        }
         if (!_isDisposed &&
+            sent &&
+            shouldChainImmediately &&
             _isStreaming &&
             !_isCapturing &&
             bleService.isConnected &&
-            (_tcpApSocket == null && _wsClients.isEmpty) &&
-            isNav &&
-            bleService.bleMapStreamEnabled) {
+            (_tcpApSocket == null && _wsClients.isEmpty)) {
           scheduleMicrotask(_renderAndStreamHeadlessFrame);
         }
       }),
@@ -1318,9 +1357,10 @@ class EspStreamService extends ChangeNotifier
       if (nowCheck.difference(_lastBleFrameSentAt).inMilliseconds < 330) return;
     } else if (route == MapStreamRoute.bleFallback || route == MapStreamRoute.bleWifiStallAssist) {
       if (bleService.isSendingBleJpeg) return;
+      final bool fastBle = bleService.espSupportsBleScale;
       final int minBleIntervalMs = route == MapStreamRoute.bleWifiStallAssist
-          ? 450
-          : (isNav ? 90 : 900);
+          ? 350
+          : (isNav ? (fastBle ? 30 : 75) : (fastBle ? 220 : 650));
       if (nowCheck.difference(_lastBleFrameSentAt).inMilliseconds < minBleIntervalMs) {
         return;
       }
@@ -1352,12 +1392,18 @@ class EspStreamService extends ChangeNotifier
     try {
       final bool useBleBudget =
           route == MapStreamRoute.bleFallback || route == MapStreamRoute.bleWifiStallAssist;
+      final bool useBleHalfRes = useBleBudget && bleService.espSupportsBleScale;
       final int w = isNav ? 320 : 144;
       final int h = isNav ? 216 : 224;
-      final int? maxBytesOverride =
-          useBleBudget ? bleService.bleMaxJpegBytes(isNav: isNav) : null;
-      final int? initialQualityOverride =
-          useBleBudget ? (isNav ? 48 : 58) : null;
+      final bleOut = useBleHalfRes
+          ? selectBleOutputSize(isNav: isNav, espSupportsBleScale: true)
+          : null;
+      final int? maxBytesOverride = useBleBudget
+          ? bleService.bleMaxJpegBytes(isNav: isNav, halfRes: useBleHalfRes)
+          : null;
+      final int? initialQualityOverride = useBleBudget
+          ? (useBleHalfRes ? (isNav ? 40 : 46) : (isNav ? 48 : 58))
+          : null;
 
       final userPos = navManager?.currentLocation ?? const LatLng(20.9832, 105.8425);
       final double heading = navManager?.effectiveHeading ?? navManager?.currentHeading ?? 0.0;
@@ -1401,6 +1447,8 @@ class EspStreamService extends ChangeNotifier
               h,
               quality: initialQualityOverride ?? 88,
               maxBytesOverride: maxBytesOverride,
+              outputWidth: bleOut?.width,
+              outputHeight: bleOut?.height,
             );
           }
         } catch (_) {}
@@ -1413,12 +1461,16 @@ class EspStreamService extends ChangeNotifier
               h,
               maxBytesOverride: maxBytesOverride,
               initialQualityOverride: initialQualityOverride,
+              outputWidth: bleOut?.width,
+              outputHeight: bleOut?.height,
             )
           : await _renderCpuMapFrame(
               w,
               h,
               maxBytesOverride: maxBytesOverride,
               initialQualityOverride: initialQualityOverride,
+              outputWidth: bleOut?.width,
+              outputHeight: bleOut?.height,
             );
 
       if (jpegBytes == null || jpegBytes.isEmpty) {
@@ -1433,6 +1485,7 @@ class EspStreamService extends ChangeNotifier
 
       _latestJpegBytes = jpegBytes;
       _latestFrameIsNav = isNav;
+      _latestFrameIsHalfRes = useBleHalfRes;
       _frameSizeKb = (jpegBytes.length / 1024).round();
       _frameCount++;
       _framesInCurrentSec++;
@@ -1778,6 +1831,8 @@ class EspStreamService extends ChangeNotifier
     int h, {
     int? maxBytesOverride,
     int? initialQualityOverride,
+    int? outputWidth,
+    int? outputHeight,
   }) async {
     try {
       final userPos = navManager?.currentLocation ?? const LatLng(20.9832, 105.8425);
@@ -1862,6 +1917,8 @@ class EspStreamService extends ChangeNotifier
           h,
           quality: initialQualityOverride ?? 88,
           maxBytesOverride: maxBytesOverride,
+          outputWidth: outputWidth,
+          outputHeight: outputHeight,
           roadLabels: _serializeRoadLabels(labels),
           isDark: isDark,
         );
@@ -1991,6 +2048,8 @@ class EspStreamService extends ChangeNotifier
         h,
         quality: initialQualityOverride ?? 88,
         maxBytesOverride: maxBytesOverride,
+        outputWidth: outputWidth,
+        outputHeight: outputHeight,
       );
     } catch (e, stack) {
       debugPrint('[_renderCpuMapFrame Error] $e\n$stack');
@@ -2020,6 +2079,8 @@ class EspStreamService extends ChangeNotifier
     int h, {
     int? maxBytesOverride,
     int? initialQualityOverride,
+    int? outputWidth,
+    int? outputHeight,
   }) async {
     try {
       final userPos = navManager?.currentLocation ?? const LatLng(20.9832, 105.8425);
@@ -2276,6 +2337,8 @@ class EspStreamService extends ChangeNotifier
           h,
           quality: targetQuality,
           maxBytesOverride: maxBytesOverride,
+          outputWidth: outputWidth,
+          outputHeight: outputHeight,
           hud: hudData,
           roadLabels: osmNavRoadLabels,
           isDark: isDark,
@@ -2287,15 +2350,29 @@ class EspStreamService extends ChangeNotifier
 
       // Pure-Dart fallback if non-iOS or native encoder returned null
       _drawStandbyVehiclePuck(frame, vx, vy, isDark);
+      final img.Image encodeFrame = (outputWidth != null &&
+              outputHeight != null &&
+              outputWidth > 0 &&
+              outputHeight > 0 &&
+              (outputWidth != w || outputHeight != h))
+          ? img.copyResize(
+              frame,
+              width: outputWidth,
+              height: outputHeight,
+              interpolation: img.Interpolation.linear,
+            )
+          : frame;
       final maxBytes = maxBytesOverride ?? _maxJpegFrameBytes;
-      var jpg = Uint8List.fromList(img.encodeJpg(frame, quality: targetQuality));
+      var jpg = Uint8List.fromList(img.encodeJpg(encodeFrame, quality: targetQuality));
       if (jpg.length > maxBytes) {
-        final List<int> ladder = maxBytes <= 10500
-            ? const [52, 44, 36, 28, 22, 18, 14, 10]
-            : const [78, 70, 62, 54, 46, 38, 30, 22];
+        final List<int> ladder = maxBytes <= 4000
+            ? const [34, 28, 24, 20, 16, 12]
+            : (maxBytes <= 10500
+                ? const [52, 44, 36, 28, 22, 18, 14, 10]
+                : const [78, 70, 62, 54, 46, 38, 30, 22]);
         for (final q in ladder) {
           if (targetQuality <= q) continue;
-          jpg = Uint8List.fromList(img.encodeJpg(frame, quality: q));
+          jpg = Uint8List.fromList(img.encodeJpg(encodeFrame, quality: q));
           if (jpg.length <= maxBytes) break;
         }
       }

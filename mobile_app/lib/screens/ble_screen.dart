@@ -808,7 +808,11 @@ class _BleScreenState extends State<BleScreen> with SingleTickerProviderStateMix
                       ),
                       Text(
                         bleMapEnabled
-                            ? 'Bật: Cho phép stream Màn 3 qua BLE khi mất/khựng Wi-Fi (mờ hơn)'
+                            ? (bleService.espSupportsBleScale
+                                ? 'Bật: Giảm 1/2 độ phân giải (160×108) tăng FPS khi mất/khựng Wi-Fi'
+                                : (bleService.isConnected
+                                    ? 'Bật: Stream qua BLE (nạp firmware v2.0.3+ để giảm 1/2 phân giải, tăng FPS)'
+                                    : 'Bật: Cho phép stream Màn 3 qua BLE khi mất/khựng Wi-Fi (tăng FPS từ v2.0.3+)'))
                             : 'Tắt: Mất Wi-Fi sẽ dẫn đường Màn 2; luôn ưu tiên Wi-Fi 30 FPS',
                         style: const TextStyle(color: _textSecondary, fontSize: 11),
                         maxLines: 2,

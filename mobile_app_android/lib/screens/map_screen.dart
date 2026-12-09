@@ -153,6 +153,8 @@ class MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     MapSettingsService().addListener(_onMapProviderChanged);
     _savedPlacesService.addListener(_refreshSearchModal);
+    SearchService.recentSearchesVersion.addListener(_refreshSearchModal);
+    unawaited(_searchService.loadRecentSearches());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final navManager = Provider.of<NavigationManager>(context, listen: false);
       if (navManager.currentLocation != null) {
@@ -628,6 +630,7 @@ class MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _mapController?.removeListener(_onMapCameraChanged);
     MapSettingsService().removeListener(_onMapProviderChanged);
     _savedPlacesService.removeListener(_refreshSearchModal);
+    SearchService.recentSearchesVersion.removeListener(_refreshSearchModal);
     _debounceTimer?.cancel();
     _recenterTimer?.cancel();
     _vehiclePuckNotifier.dispose();
@@ -804,9 +807,9 @@ class MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     });
 
     final resolvedPlace = await _resolvePlaceCoordinateIfNeeded(place);
+    unawaited(_searchService.addRecentSearch(resolvedPlace));
     if (!mounted) return;
 
-    _searchService.addRecentSearch(resolvedPlace);
     final navManager = Provider.of<NavigationManager>(context, listen: false);
     final startPos = navManager.currentLocation ?? _userPosition;
 
@@ -877,8 +880,8 @@ class MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     });
 
     final resolvedPlace = await _resolvePlaceCoordinateIfNeeded(place);
+    unawaited(_searchService.addRecentSearch(resolvedPlace));
     if (!mounted) return;
-    _searchService.addRecentSearch(resolvedPlace);
 
     final navManager = Provider.of<NavigationManager>(context, listen: false);
     final startPos = navManager.currentLocation ?? _userPosition;
@@ -2414,6 +2417,7 @@ class MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   // Apple Maps Search Modal Sheet (Screenshot 2)
   // -------------------------------------------------------------
   void _openAppleSearchModal() {
+    unawaited(_searchService.loadRecentSearches());
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -2866,7 +2870,7 @@ class MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                                       if (_searchService.recentSearches.isNotEmpty)
                                         GestureDetector(
                                           onTap: () {
-                                            setState(() => _searchService.clearRecentSearches());
+                                            setState(() => unawaited(_searchService.clearRecentSearches()));
                                             setModalState(() {});
                                           },
                                           child: const Text('Xóa', style: TextStyle(color: Color(0xFF007AFF), fontSize: 14)),
@@ -2890,7 +2894,7 @@ class MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                                                 child: Text('Chưa có lịch sử tìm kiếm', style: TextStyle(color: Colors.black38, fontSize: 14)),
                                               ),
                                             ]
-                                          : _searchService.recentSearches.take(4).map((p) {
+                                          : _searchService.recentSearches.take(10).map((p) {
                                               return Column(
                                                 children: [
                                                   ListTile(
@@ -2898,7 +2902,14 @@ class MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                                                     leading: const Icon(Icons.search_rounded, color: Colors.black45, size: 20),
                                                     title: Text(p.name, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: Colors.black87)),
                                                     subtitle: Text(p.displayName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.black45, fontSize: 13)),
-                                                    trailing: const Icon(Icons.more_horiz_rounded, color: Colors.black38),
+                                                    trailing: IconButton(
+                                                      icon: const Icon(Icons.close_rounded, color: Colors.black38, size: 18),
+                                                      tooltip: 'Xóa mục này',
+                                                      onPressed: () {
+                                                        setState(() => unawaited(_searchService.removeRecentSearch(p)));
+                                                        setModalState(() {});
+                                                      },
+                                                    ),
                                                     onTap: () {
                                                       Navigator.pop(modalCtx);
                                                       _onPlaceClicked(p);

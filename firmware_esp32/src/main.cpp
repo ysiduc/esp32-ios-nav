@@ -15,7 +15,7 @@
 #include "ams_service.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "2.0.2"
+#define FW_VERSION "2.0.3"
 #endif
 
 // ESP32 SoftAP (no Internet):
@@ -60,7 +60,7 @@ static String buildDeviceConfigJson(bool restarting) {
          "\",\"mode\":\"" + String(isSta ? "STA" : "AP") +
          "\",\"ip\":\"" + ipStr +
          "\",\"port\":8081,\"tcp\":" + String(tcpConnected ? 1 : 0) +
-         ",\"fw_ver\":\"" FW_VERSION "\",\"ota\":1" +
+         ",\"fw_ver\":\"" FW_VERSION "\",\"ota\":1,\"ble_scale\":1" +
          ",\"restarting\":" + String(restarting ? 1 : 0) + "}";
 }
 
@@ -259,11 +259,50 @@ U8g2_for_TFT_eSPI u8f_marquee;
 bool g_clipMapOnly = false;
 int16_t g_clipX = 6, g_clipY = 8, g_clipW = 144, g_clipH = 224;
 bool g_skipNavPopup = false;
+bool g_jpgUpscale2x = false;
+int16_t g_upscaleOffX = 0;
+int16_t g_upscaleOffY = 0;
+static uint16_t g_upscaleBuf[32 * 32]; // 2 KB static DRAM buffer (TJpgDec max MCU 16x16 -> 32x32)
 bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) {
-  if (y >= tft.height() || x >= tft.width()) return 1;
-  if (g_clipMapOnly && (x + (int16_t)w <= g_clipX || x >= g_clipX + g_clipW || y + (int16_t)h <= g_clipY || y >= g_clipY + g_clipH)) return 1;
-  if (g_skipNavPopup && x >= 144 && y >= 24 && y < 72) return 1;
-  tft.pushImage(x, y, w, h, bitmap);
+  if (!g_jpgUpscale2x) {
+    if (y >= tft.height() || x >= tft.width()) return 1;
+    if (g_clipMapOnly && (x + (int16_t)w <= g_clipX || x >= g_clipX + g_clipW || y + (int16_t)h <= g_clipY || y >= g_clipY + g_clipH)) return 1;
+    if (g_skipNavPopup && x >= 144 && y >= 24 && y < 72) return 1;
+    tft.pushImage(x, y, w, h, bitmap);
+    return 1;
+  }
+
+  const int16_t dx = g_upscaleOffX + x * 2;
+  const int16_t dy = g_upscaleOffY + y * 2;
+  const uint16_t dw = w * 2;
+  const uint16_t dh = h * 2;
+  if (dw == 0 || dh == 0 || dw > 32 || dh > 32) return 1;
+  if (dy >= tft.height() || dx >= tft.width() || dx + (int16_t)dw <= 0 || dy + (int16_t)dh <= 0) return 1;
+  if (g_clipMapOnly && (dx + (int16_t)dw <= g_clipX || dx >= g_clipX + g_clipW || dy + (int16_t)dh <= g_clipY || dy >= g_clipY + g_clipH)) return 1;
+  if (g_skipNavPopup && dx >= 144 && dy >= 24 && dy + (int16_t)dh <= 72) return 1;
+
+  for (uint16_t row = 0; row < h; row++) {
+    const uint16_t* srcRow = bitmap + row * w;
+    uint16_t* dstRow0 = g_upscaleBuf + (row * 2) * dw;
+    uint16_t* dstRow1 = dstRow0 + dw;
+    for (uint16_t col = 0; col < w; col++) {
+      const uint16_t px = srcRow[col];
+      dstRow0[col * 2] = px;
+      dstRow0[col * 2 + 1] = px;
+    }
+    memcpy(dstRow1, dstRow0, dw * sizeof(uint16_t));
+  }
+
+  if (g_skipNavPopup && dx >= 144 && dy < 72 && dy + (int16_t)dh > 72) {
+    const int16_t skipRows = 72 - dy;
+    const uint16_t remH = (uint16_t)((int16_t)dh - skipRows);
+    if (remH > 0) {
+      tft.pushImage(dx, 72, dw, remH, g_upscaleBuf + skipRows * dw);
+    }
+    return 1;
+  }
+
+  tft.pushImage(dx, dy, dw, dh, g_upscaleBuf);
   return 1;
 }
 #endif
@@ -362,8 +401,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     AppleNotificationService::connHandle = desc->conn_handle;
     AppleCurrentTimeService::connHandle = desc->conn_handle;
 
-    // Request Apple-compliant connection parameters (20ms - 40ms interval, 6000ms supervision timeout)
-    pServer->updateConnParams(desc->conn_handle, 16, 32, 0, 600);
+    // Request faster Apple-compliant connection parameters (15ms - 30ms interval, 6000ms supervision timeout)
+    pServer->updateConnParams(desc->conn_handle, 12, 24, 0, 600);
 
     // Stop advertising while connected to eliminate 2.4GHz RF collisions with Wi-Fi & BLE link
     NimBLEDevice::stopAdvertising();
@@ -1477,16 +1516,52 @@ void loop() {
     // Never overwrite Màn 1 (STATE_STANDBY_WATCHFACE) when BLE/app disconnected, even if Wi-Fi stays connected.
     if (frameLen > 100 && display.isAppConnected() && display.getCurrentState() != STATE_STANDBY_WATCHFACE) {
       lastFrameTime = millis();
+      g_jpgUpscale2x = false;
       uint16_t jpgW = 0, jpgH = 0;
       TJpgDec.getJpgSize(&jpgW, &jpgH, frameBuf, frameLen);
       if (jpgW >= 300) {
         display.setFullScreenStream(true);
         g_clipMapOnly = false;
+        g_jpgUpscale2x = false;
         tft.resetViewport();
         int mapY = (jpgH <= 216) ? 24 : 0;
         g_skipNavPopup = display.isPopupActive() && (display.getCurrentState() == STATE_NAVIGATION);
         TJpgDec.drawJpg(0, mapY, frameBuf, frameLen);
         display.onFrameRendered();
+      } else if (jpgW >= 150 && jpgW <= 170 && jpgH >= 96 && jpgH <= 128) {
+        display.setFullScreenStream(true);
+        g_clipMapOnly = false;
+        tft.resetViewport();
+        int mapY = (jpgH * 2 <= 216) ? 24 : 0;
+        g_skipNavPopup = display.isPopupActive() && (display.getCurrentState() == STATE_NAVIGATION);
+        g_jpgUpscale2x = true;
+        g_upscaleOffX = 0;
+        g_upscaleOffY = mapY;
+        TJpgDec.drawJpg(0, 0, frameBuf, frameLen);
+        g_jpgUpscale2x = false;
+        display.onFrameRendered();
+      } else if (jpgW > 0 && jpgW <= 80 && jpgH >= 96 && jpgH <= 124 && !display.isNavigating()) {
+        int16_t mx, my, mw, mh, br;
+        uint16_t bCol;
+        display.getIdleMinimapRect(mx, my, mw, mh, br, bCol);
+        display.setFullScreenStream(false);
+        if (display.getCurrentState() == STATE_APP_IDLE_MAP) {
+          g_clipX = mx; g_clipY = my; g_clipW = mw; g_clipH = mh;
+          g_clipMapOnly = true;
+          g_skipNavPopup = false;
+          tft.setViewport(mx, my, mw, mh, false);
+          g_jpgUpscale2x = true;
+          g_upscaleOffX = mx - ((int16_t)(jpgW * 2) - mw) / 2;
+          g_upscaleOffY = my - ((int16_t)(jpgH * 2) - mh) / 2;
+          TJpgDec.drawJpg(0, 0, frameBuf, frameLen);
+          g_jpgUpscale2x = false;
+          tft.resetViewport();
+          g_clipMapOnly = false;
+          if (bCol != 0) {
+            tft.drawRoundRect(mx - 2, my - 2, mw + 4, mh + 4, br, bCol);
+          }
+          display.onFrameRendered();
+        }
       } else if (jpgW > 0 && !display.isNavigating()) {
         int16_t mx, my, mw, mh, br;
         uint16_t bCol;
@@ -1496,6 +1571,7 @@ void loop() {
           g_clipX = mx; g_clipY = my; g_clipW = mw; g_clipH = mh;
           g_clipMapOnly = true;
           g_skipNavPopup = false;
+          g_jpgUpscale2x = false;
           tft.setViewport(mx, my, mw, mh, false);
           TJpgDec.drawJpg(mx - (144 - mw) / 2, my - (224 - mh) / 2, frameBuf, frameLen);
           tft.resetViewport();

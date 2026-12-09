@@ -93,6 +93,7 @@ class BleService extends ChangeNotifier {
   int _brightnessPct = 100;
   String? _espFirmwareVersion;
   bool _espSupportsOta = false;
+  bool _espSupportsBleScale = false;
 
   // Getters
   bool get isScanning => _isScanning;
@@ -103,6 +104,7 @@ class BleService extends ChangeNotifier {
   int get brightnessPct => _brightnessPct;
   String? get espFirmwareVersion => _espFirmwareVersion;
   bool get espSupportsOta => _espSupportsOta;
+  bool get espSupportsBleScale => _espSupportsBleScale;
   String? get lastScanError => _lastScanError;
   bool get needsBlePermission => _needsBlePermission;
   bool get needsLocationServiceForBle => _needsLocationServiceForBle;
@@ -1230,19 +1232,53 @@ class BleService extends ChangeNotifier {
 
   int get bleImageChunkPayloadSize => computeBleChunkPayloadSize(currentMtu);
 
-  /// Target JPEG size budget tuned for smooth BLE transfer (lower bitrate / blurrier at small MTU).
   @visibleForTesting
-  static int computeBleMaxJpegBytes({required int mtu, required bool isNav}) {
+  static bool isVersionAtLeast(String? ver, int major, int minor, int patch) {
+    if (ver == null || ver.trim().isEmpty) return false;
+    final clean = ver.trim().replaceFirst(RegExp(r'^[vV]'), '');
+    final parts = clean.split('.');
+    int parsePart(int idx) {
+      if (idx >= parts.length) return 0;
+      final m = RegExp(r'^\d+').firstMatch(parts[idx].trim());
+      return m == null ? 0 : (int.tryParse(m.group(0)!) ?? 0);
+    }
+
+    final vMaj = parsePart(0);
+    final vMin = parsePart(1);
+    final vPat = parsePart(2);
+    if (vMaj != major) return vMaj > major;
+    if (vMin != minor) return vMin > minor;
+    return vPat >= patch;
+  }
+
+  /// Target JPEG size budget tuned for smooth BLE transfer (compact half-res when ESP32 >= v2.0.3 supports 2x upscale).
+  @visibleForTesting
+  static int computeBleMaxJpegBytes({
+    required int mtu,
+    required bool isNav,
+    bool halfRes = false,
+  }) {
     final payload = computeBleChunkPayloadSize(mtu);
     final maxByChunks = payload * 255;
-    final target = mtu >= 247
-        ? (isNav ? 9500 : 6000)
-        : (mtu >= 185 ? (isNav ? 6800 : 5000) : (isNav ? 4500 : 3500));
+    final int target;
+    if (halfRes) {
+      target = mtu >= 247
+          ? (isNav ? 3400 : 2400)
+          : (mtu >= 185 ? (isNav ? 2600 : 1900) : (isNav ? 2000 : 1500));
+    } else {
+      target = mtu >= 247
+          ? (isNav ? 9500 : 6000)
+          : (mtu >= 185 ? (isNav ? 6800 : 5000) : (isNav ? 4500 : 3500));
+    }
     return target < maxByChunks ? target : maxByChunks;
   }
 
-  int bleMaxJpegBytes({required bool isNav}) =>
-      computeBleMaxJpegBytes(mtu: currentMtu, isNav: isNav);
+  int bleMaxJpegBytes({required bool isNav, bool? halfRes}) =>
+      computeBleMaxJpegBytes(
+        mtu: currentMtu,
+        isNav: isNav,
+        halfRes: halfRes ?? _espSupportsBleScale,
+      );
 
   /// Encodes a JPEG frame into firmware 0xAA 0xBB chunked BLE packets.
   @visibleForTesting
@@ -1366,6 +1402,9 @@ class BleService extends ChangeNotifier {
     _lastSentBatteryLevel = null;
     _suppressNavJsonForBleStream = false;
     _isSendingBleJpeg = false;
+    _espFirmwareVersion = null;
+    _espSupportsOta = false;
+    _espSupportsBleScale = false;
     _disableBackgroundKeepAlive();
     _addLog('Đã ngắt kết nối BLE', isTx: false);
     notifyListeners();
@@ -1466,6 +1505,14 @@ class BleService extends ChangeNotifier {
           _espSupportsOta = rawOta;
         } else if (rawOta is num) {
           _espSupportsOta = rawOta != 0;
+        }
+        final rawBleScale = json['ble_scale'];
+        if (rawBleScale is bool) {
+          _espSupportsBleScale = rawBleScale;
+        } else if (rawBleScale is num) {
+          _espSupportsBleScale = rawBleScale != 0;
+        } else {
+          _espSupportsBleScale = isVersionAtLeast(_espFirmwareVersion, 2, 0, 3);
         }
         _addLog(
           'Đồng bộ cấu hình ESP32: BT="$_customBleName", Mode=$_wifiMode'

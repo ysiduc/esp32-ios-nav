@@ -415,6 +415,9 @@ class MainActivity : FlutterActivity() {
                         rawQuality.toInt().coerceIn(10, 100)
                     }
                     val isDark = (args?.get("isDark") as? Boolean) ?: false
+                    val outputWidth = (args?.get("outputWidth") as? Number)?.toInt()
+                    val outputHeight = (args?.get("outputHeight") as? Number)?.toInt()
+                    val maxBytes = (args?.get("maxBytes") as? Number)?.toInt()
                     @Suppress("UNCHECKED_CAST")
                     val roadLabels = args?.get("roadLabels") as? List<Map<String, Any>>
                     @Suppress("UNCHECKED_CAST")
@@ -432,7 +435,10 @@ class MainActivity : FlutterActivity() {
                                     quality = quality,
                                     isDark = isDark,
                                     roadLabels = roadLabels,
-                                    hud = hud
+                                    hud = hud,
+                                    outputWidth = outputWidth,
+                                    outputHeight = outputHeight,
+                                    maxBytes = maxBytes
                                 )
                                 mainHandler.post { result.success(jpegBytes) }
                             } catch (t: Throwable) {
@@ -1822,7 +1828,10 @@ class MainActivity : FlutterActivity() {
         quality: Int,
         isDark: Boolean,
         roadLabels: List<Map<String, Any>>?,
-        hud: Map<String, Any>?
+        hud: Map<String, Any>?,
+        outputWidth: Int? = null,
+        outputHeight: Int? = null,
+        maxBytes: Int? = null
     ): ByteArray {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(rgba, 0, width * height * 4))
@@ -1835,10 +1844,37 @@ class MainActivity : FlutterActivity() {
             drawNavigationHud(canvas, hud, width.toFloat(), height.toFloat())
         }
 
+        val encodeBmp = if (outputWidth != null && outputHeight != null &&
+            outputWidth > 0 && outputHeight > 0 &&
+            (outputWidth != width || outputHeight != height)
+        ) {
+            Bitmap.createScaledBitmap(bitmap, outputWidth, outputHeight, true).also {
+                bitmap.recycle()
+            }
+        } else {
+            bitmap
+        }
+
         val out = ByteArrayOutputStream(16384)
-        bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(10, 100), out)
-        bitmap.recycle()
-        return out.toByteArray()
+        var q = quality.coerceIn(10, 100)
+        encodeBmp.compress(Bitmap.CompressFormat.JPEG, q, out)
+        var bytes = out.toByteArray()
+        if (maxBytes != null && maxBytes > 0 && bytes.size > maxBytes) {
+            val ladder = when {
+                maxBytes <= 4000 -> intArrayOf(34, 28, 24, 20, 16, 12)
+                maxBytes <= 10500 -> intArrayOf(52, 44, 36, 28, 22, 18, 14, 10)
+                else -> intArrayOf(78, 70, 62, 54, 46, 38, 30, 22)
+            }
+            for (fallbackQ in ladder) {
+                if (q <= fallbackQ) continue
+                out.reset()
+                encodeBmp.compress(Bitmap.CompressFormat.JPEG, fallbackQ, out)
+                bytes = out.toByteArray()
+                if (bytes.size <= maxBytes) break
+            }
+        }
+        encodeBmp.recycle()
+        return bytes
     }
 
     private fun drawRoadLabels(

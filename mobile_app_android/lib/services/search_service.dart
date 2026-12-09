@@ -1,6 +1,8 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../config/goong_config.dart';
 import '../config/mapbox_config.dart';
 import '../models/route_model.dart';
@@ -578,49 +580,164 @@ class SearchService {
     ),
   ];
 
-  // Recent searches cache
-  static final List<MapPlace> _recentSearches = [
-    MapPlace(
-      name: 'Hồ Hoàn Kiếm',
-      displayName: 'Hồ Hoàn Kiếm, Quận Hoàn Kiếm, Hà Nội',
-      coordinate: const LatLng(21.0285, 105.8542),
-      type: 'water',
-    ),
-    MapPlace(
-      name: 'Chợ Bến Thành',
-      displayName: 'Chợ Bến Thành, Quận 1, TP. Hồ Chí Minh',
-      coordinate: const LatLng(10.7725, 106.6980),
-      type: 'marketplace',
-    ),
-    MapPlace(
-      name: 'Keangnam Landmark 72',
-      displayName: 'Đường Phạm Hùng, Mễ Trì, Nam Từ Liêm, Hà Nội',
-      coordinate: const LatLng(21.016922, 105.783688),
-      type: 'commercial',
-    ),
-    MapPlace(
-      name: 'Landmark 81',
-      displayName: 'Số 720A Điện Biên Phủ, Phường 22, Bình Thạnh, TP.HCM',
-      coordinate: const LatLng(10.7952, 106.7218),
-      type: 'building',
-    ),
-  ];
+  // Persistent recent searches cache
+  static const String _recentSearchesPrefKey = 'ysiducnaga_recent_searches_v1';
+  static const int _maxRecentSearches = 20;
+  static final List<MapPlace> _recentSearches = [];
+  static bool _recentSearchesLoaded = false;
+  static Future<void>? _loadRecentFuture;
+  static int _historyEpoch = 0;
+  static final ValueNotifier<int> recentSearchesVersion = ValueNotifier<int>(0);
 
   List<MapPlace> get recentSearches => List.unmodifiable(_recentSearches);
 
-  void addRecentSearch(MapPlace place) {
-    _recentSearches.removeWhere((p) =>
-        p.name.toLowerCase() == place.name.toLowerCase() ||
-        (p.coordinate.latitude == place.coordinate.latitude &&
-            p.coordinate.longitude == place.coordinate.longitude));
-    _recentSearches.insert(0, place);
-    if (_recentSearches.length > 10) {
-      _recentSearches.removeLast();
+  static bool _isSamePlace(MapPlace a, MapPlace b) {
+    if (a.placeId != null &&
+        a.placeId!.isNotEmpty &&
+        b.placeId != null &&
+        b.placeId!.isNotEmpty &&
+        a.placeId == b.placeId) {
+      return true;
     }
+    final bool sameName =
+        a.name.trim().toLowerCase() == b.name.trim().toLowerCase();
+    final bool sameDisplay =
+        a.displayName.trim().toLowerCase() == b.displayName.trim().toLowerCase();
+    if (sameName && sameDisplay) return true;
+    final bool aHasCoord = a.coordinate.latitude != 0 || a.coordinate.longitude != 0;
+    final bool bHasCoord = b.coordinate.latitude != 0 || b.coordinate.longitude != 0;
+    if (aHasCoord &&
+        bHasCoord &&
+        (a.coordinate.latitude - b.coordinate.latitude).abs() < 0.0001 &&
+        (a.coordinate.longitude - b.coordinate.longitude).abs() < 0.0001) {
+      return true;
+    }
+    return false;
   }
 
-  void clearRecentSearches() {
+  static List<MapPlace> _decodeRecentList(List<String> rawList) {
+    final decoded = <MapPlace>[];
+    for (final itemStr in rawList) {
+      try {
+        final map = jsonDecode(itemStr) as Map<String, dynamic>;
+        final name = (map['name'] as String? ?? '').trim();
+        if (name.isEmpty) continue;
+        final lat = (map['lat'] as num?)?.toDouble() ?? 0.0;
+        final lng = (map['lng'] as num?)?.toDouble() ?? 0.0;
+        decoded.add(MapPlace(
+          name: name,
+          displayName: (map['displayName'] as String?)?.trim().isNotEmpty == true
+              ? (map['displayName'] as String).trim()
+              : name,
+          coordinate: LatLng(lat, lng),
+          type: map['type'] as String?,
+          category: map['category'] as String?,
+          placeId: map['placeId'] as String?,
+        ));
+      } catch (_) {}
+    }
+    return decoded;
+  }
+
+  static Future<void> _persistRecentSearches() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final encoded = _recentSearches.map((p) {
+        return jsonEncode({
+          'name': p.name,
+          'displayName': p.displayName,
+          'lat': p.coordinate.latitude,
+          'lng': p.coordinate.longitude,
+          'type': p.type,
+          'category': p.category,
+          'placeId': p.placeId,
+        });
+      }).toList(growable: false);
+      await prefs.setStringList(_recentSearchesPrefKey, encoded);
+    } catch (_) {}
+  }
+
+  Future<void> loadRecentSearches({bool force = false}) async {
+    if (_recentSearchesLoaded && !force) return;
+    if (_loadRecentFuture != null && !force) {
+      return _loadRecentFuture!;
+    }
+    final int startEpoch = _historyEpoch;
+    final future = () async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final rawList = prefs.getStringList(_recentSearchesPrefKey) ?? const <String>[];
+        final loaded = _decodeRecentList(rawList);
+        if (_historyEpoch != startEpoch) {
+          // A mutation happened while reading from disk; merge disk items behind newer entries.
+          for (final diskItem in loaded) {
+            if (_recentSearches.length >= _maxRecentSearches) break;
+            if (!_recentSearches.any((cur) => _isSamePlace(cur, diskItem))) {
+              _recentSearches.add(diskItem);
+            }
+          }
+          _recentSearchesLoaded = true;
+          recentSearchesVersion.value++;
+          await _persistRecentSearches();
+          return;
+        }
+        _recentSearches
+          ..clear()
+          ..addAll(loaded.take(_maxRecentSearches));
+        _recentSearchesLoaded = true;
+        recentSearchesVersion.value++;
+      } catch (_) {
+        _recentSearchesLoaded = true;
+      } finally {
+        _loadRecentFuture = null;
+      }
+    }();
+    _loadRecentFuture = future;
+    return future;
+  }
+
+  Future<void> addRecentSearch(MapPlace place) async {
+    final cleanName = place.name.trim();
+    if (cleanName.isEmpty) return;
+
+    _historyEpoch++;
+    _recentSearches.removeWhere((p) => _isSamePlace(p, place));
+    _recentSearches.insert(0, place);
+    if (_recentSearches.length > _maxRecentSearches) {
+      _recentSearches.removeRange(_maxRecentSearches, _recentSearches.length);
+    }
+    recentSearchesVersion.value++;
+
+    if (!_recentSearchesLoaded) {
+      await loadRecentSearches();
+    }
+    await _persistRecentSearches();
+  }
+
+  Future<void> removeRecentSearch(MapPlace place) async {
+    _historyEpoch++;
+    _recentSearches.removeWhere((p) => _isSamePlace(p, place));
+    recentSearchesVersion.value++;
+    if (!_recentSearchesLoaded) {
+      _recentSearchesLoaded = true;
+    }
+    await _persistRecentSearches();
+  }
+
+  Future<void> clearRecentSearches() async {
+    _historyEpoch++;
     _recentSearches.clear();
+    _recentSearchesLoaded = true;
+    recentSearchesVersion.value++;
+    await _persistRecentSearches();
+  }
+
+  @visibleForTesting
+  static void resetRecentSearchesCacheForTest() {
+    _recentSearches.clear();
+    _recentSearchesLoaded = false;
+    _loadRecentFuture = null;
+    _historyEpoch++;
   }
 
   /// Remove Vietnamese diacritics for ultra-flexible search
