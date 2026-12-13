@@ -81,6 +81,7 @@ class BleService extends ChangeNotifier {
   int? _lastSentBatteryLevel;
   bool _isSendingBleJpeg = false;
   bool _cancelBleJpegRequested = false;
+  bool _bleWriteWithResponseFailed = false;
   int _bleJpegFrameSeq = 0;
   String _customBleName = 'Hoa hướng dương';
   String _wifiSsid = 'Hoa hướng dương';
@@ -937,6 +938,7 @@ class BleService extends ChangeNotifier {
 
       _connectedDevice = device;
       _isConnecting = false;
+      _bleWriteWithResponseFailed = false;
 
       // Request maximum MTU (512/517) and high connection priority on Android for high-speed BLE
       try {
@@ -1345,7 +1347,7 @@ class BleService extends ChangeNotifier {
     _bleJpegFrameSeq = (_bleJpegFrameSeq + 1) & 0xFF;
     _isSendingBleJpeg = true;
     _cancelBleJpegRequested = false;
-    final supportsWrite = _writeCharacteristic!.properties.write;
+    final supportsWrite = _writeCharacteristic!.properties.write && !_bleWriteWithResponseFailed;
     final supportsWriteNr = _writeCharacteristic!.properties.writeWithoutResponse;
     final mtu = currentMtu;
     try {
@@ -1358,7 +1360,20 @@ class BleService extends ChangeNotifier {
           supportsWrite: supportsWrite,
           supportsWriteWithoutResponse: supportsWriteNr,
         );
-        await char.write(packets[i], withoutResponse: chunkWithoutResponse);
+        if (!chunkWithoutResponse) {
+          try {
+            await char.write(packets[i], withoutResponse: false, timeout: 2);
+          } catch (e) {
+            if (supportsWriteNr && _isConnected && !_cancelBleJpegRequested) {
+              _bleWriteWithResponseFailed = true;
+              await char.write(packets[i], withoutResponse: true);
+            } else {
+              rethrow;
+            }
+          }
+        } else {
+          await char.write(packets[i], withoutResponse: true);
+        }
         _lastTxTime = DateTime.now();
         if (i + 1 < packets.length) {
           if (mtu < 185 && chunkWithoutResponse) {
@@ -1424,6 +1439,7 @@ class BleService extends ChangeNotifier {
     _lastSentBatteryLevel = null;
     _suppressNavJsonForBleStream = false;
     _isSendingBleJpeg = false;
+    _bleWriteWithResponseFailed = false;
     _espFirmwareVersion = null;
     _espSupportsOta = false;
     _espSupportsBleScale = false;

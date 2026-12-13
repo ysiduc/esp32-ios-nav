@@ -15,7 +15,7 @@
 #include "ams_service.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION "2.0.4"
+#define FW_VERSION "2.0.5"
 #endif
 
 // ESP32 SoftAP (no Internet):
@@ -173,10 +173,13 @@ static void enqueueTcpAck() {
   portEXIT_CRITICAL(&frameMux);
 }
 
+static uint8_t tcpWriteFailCount = 0;
+
 static void resetTcpAcks() {
   portENTER_CRITICAL(&frameMux);
   tcpPendingAcks = 0;
   portEXIT_CRITICAL(&frameMux);
+  tcpWriteFailCount = 0;
 }
 
 static void flushPendingTcpAcks() {
@@ -189,7 +192,18 @@ static void flushPendingTcpAcks() {
   uint8_t acks[8];
   const uint8_t n = (count > 8) ? 8 : count;
   memset(acks, 'K', n);
-  tcpStreamClient.write(acks, n);
+  size_t written = tcpStreamClient.write(acks, n);
+  if (written == 0) {
+    tcpWriteFailCount++;
+    if (tcpWriteFailCount >= 2) {
+      tcpStreamClient.stop();
+      tcpConnected = false;
+      resetTcpAcks();
+      Serial.println("[TCP] Closed stalled socket after write fail");
+    }
+  } else {
+    tcpWriteFailCount = 0;
+  }
 }
 
 // =========================================================================
@@ -263,22 +277,13 @@ bool g_jpgUpscale2x = false;
 int16_t g_upscaleOffX = 0;
 int16_t g_upscaleOffY = 0;
 static uint16_t g_upscaleBuf[32 * 32]; // 2 KB static DRAM buffer (TJpgDec max MCU 16x16 -> 32x32)
-static uint16_t g_dmaBuf[2][32 * 32]; // Ping-pong 4 KB internal DRAM buffers for SPI DMA
-static uint8_t g_dmaSel = 0;
-static bool g_dmaReady = false;
-static bool g_useDmaForJpg = false;
 
 bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) {
   if (!g_jpgUpscale2x) {
     if (y >= tft.height() || x >= tft.width()) return 1;
     if (g_clipMapOnly && (x + (int16_t)w <= g_clipX || x >= g_clipX + g_clipW || y + (int16_t)h <= g_clipY || y >= g_clipY + g_clipH)) return 1;
     if (g_skipNavPopup && x >= 144 && y >= 24 && y < 72) return 1;
-    if (g_useDmaForJpg && !g_clipMapOnly && w <= 32 && h <= 32) {
-      tft.pushImageDMA(x, y, w, h, bitmap, g_dmaBuf[g_dmaSel]);
-      g_dmaSel ^= 1;
-    } else {
-      tft.pushImage(x, y, w, h, bitmap);
-    }
+    tft.pushImage(x, y, w, h, bitmap);
     return 1;
   }
 
@@ -307,22 +312,12 @@ bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) 
     const int16_t skipRows = 72 - dy;
     const uint16_t remH = (uint16_t)((int16_t)dh - skipRows);
     if (remH > 0) {
-      if (g_useDmaForJpg && !g_clipMapOnly) {
-        tft.pushImageDMA(dx, 72, dw, remH, g_upscaleBuf + skipRows * dw, g_dmaBuf[g_dmaSel]);
-        g_dmaSel ^= 1;
-      } else {
-        tft.pushImage(dx, 72, dw, remH, g_upscaleBuf + skipRows * dw);
-      }
+      tft.pushImage(dx, 72, dw, remH, g_upscaleBuf + skipRows * dw);
     }
     return 1;
   }
 
-  if (g_useDmaForJpg && !g_clipMapOnly) {
-    tft.pushImageDMA(dx, dy, dw, dh, g_upscaleBuf, g_dmaBuf[g_dmaSel]);
-    g_dmaSel ^= 1;
-  } else {
-    tft.pushImage(dx, dy, dw, dh, g_upscaleBuf);
-  }
+  tft.pushImage(dx, dy, dw, dh, g_upscaleBuf);
   return 1;
 }
 #endif
@@ -421,8 +416,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     AppleNotificationService::connHandle = desc->conn_handle;
     AppleCurrentTimeService::connHandle = desc->conn_handle;
 
-    // Request faster Apple-compliant connection parameters (15ms - 20ms interval, 6000ms supervision timeout)
-    pServer->updateConnParams(desc->conn_handle, 12, 16, 0, 600);
+    // Request faster Apple-compliant connection parameters (15ms - 30ms interval, 6000ms supervision timeout)
+    pServer->updateConnParams(desc->conn_handle, 12, 24, 0, 600);
 
     // Stop advertising while connected to eliminate 2.4GHz RF collisions with Wi-Fi & BLE link
     NimBLEDevice::stopAdvertising();
@@ -945,6 +940,7 @@ static void tcpStreamTask(void* param) {
               if (tcpStreamClient) tcpStreamClient.stop();
               tcpStreamClient = revClient;
               tcpStreamClient.setNoDelay(true);
+              tcpStreamClient.setTimeout(1);
               resetTcpAcks();
               tcpConnected = true;
               rxState = 0;
@@ -991,6 +987,7 @@ static void tcpStreamTask(void* param) {
         if (tcpStreamClient) tcpStreamClient.stop();
         tcpStreamClient = incoming;
         tcpStreamClient.setNoDelay(true);
+        tcpStreamClient.setTimeout(1);
         resetTcpAcks();
         tcpConnected = true;
         rxState = 0;
@@ -1171,12 +1168,8 @@ void setup() {
   TJpgDec.setCallback(tft_output);
   #endif
 
-  // 2. Start Display (safe to render SPIFFS JPEGs) + Enable SPI DMA on ESP32-S3
+  // 2. Start Display (safe to render SPIFFS JPEGs)
   display.init();
-  #if defined(DISPLAY_TFT_ST7789)
-  g_dmaReady = tft.initDMA();
-  Serial.printf("[TFT] SPI DMA init: %s\n", g_dmaReady ? "OK" : "FALLBACK");
-  #endif
 #ifdef OTA_TEST_BANNER
   display.drawOtaProgress(100, 1024, 1024, "OTA TEST v" FW_VERSION " OK!", false, true);
   delay(2200);
@@ -1256,10 +1249,9 @@ void setup() {
   pAdvertising->start();
 
   // 3. Start active Wi-Fi mode (SoftAP or STA Personal Hotspot) + Non-Blocking TCP Stream (8081) + WebSocket fallback (8080)
-  // Pin TCP RX/ACK to Core 0 so Core 1 stays dedicated to TJpgDec + SPI DMA display rendering.
   applyActiveWifiMode();
   tcpStreamServer.begin();
-  xTaskCreatePinnedToCore(tcpStreamTask, "tcpStreamTask", 4096, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(tcpStreamTask, "tcpStreamTask", 4096, nullptr, 2, nullptr, 1);
 
   webSocketServer.begin();
   webSocketServer.onEvent(webSocketEvent);
@@ -1552,10 +1544,7 @@ void loop() {
         int mapY = (jpgH <= 216) ? 24 : 0;
         g_skipNavPopup = display.isPopupActive() && (display.getCurrentState() == STATE_NAVIGATION);
         tft.startWrite();
-        g_useDmaForJpg = g_dmaReady;
         TJpgDec.drawJpg(0, mapY, frameBuf, frameLen);
-        if (g_useDmaForJpg) tft.dmaWait();
-        g_useDmaForJpg = false;
         tft.endWrite();
         display.onFrameRendered();
       } else if (jpgW >= 150 && jpgW <= 170 && jpgH >= 96 && jpgH <= 128) {
@@ -1568,10 +1557,7 @@ void loop() {
         g_upscaleOffX = 0;
         g_upscaleOffY = mapY;
         tft.startWrite();
-        g_useDmaForJpg = g_dmaReady;
         TJpgDec.drawJpg(0, 0, frameBuf, frameLen);
-        if (g_useDmaForJpg) tft.dmaWait();
-        g_useDmaForJpg = false;
         tft.endWrite();
         g_jpgUpscale2x = false;
         display.onFrameRendered();
@@ -1589,7 +1575,6 @@ void loop() {
           g_upscaleOffX = mx - ((int16_t)(jpgW * 2) - mw) / 2;
           g_upscaleOffY = my - ((int16_t)(jpgH * 2) - mh) / 2;
           tft.startWrite();
-          g_useDmaForJpg = false;
           TJpgDec.drawJpg(0, 0, frameBuf, frameLen);
           tft.endWrite();
           g_jpgUpscale2x = false;
@@ -1612,7 +1597,6 @@ void loop() {
           g_jpgUpscale2x = false;
           tft.setViewport(mx, my, mw, mh, false);
           tft.startWrite();
-          g_useDmaForJpg = false;
           TJpgDec.drawJpg(mx - (144 - mw) / 2, my - (224 - mh) / 2, frameBuf, frameLen);
           tft.endWrite();
           tft.resetViewport();
