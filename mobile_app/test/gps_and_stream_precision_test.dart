@@ -137,10 +137,10 @@ void main() {
   });
 
   group('EspStreamService high-clarity JPEG encoding', () {
-    test('uses 26.5KB frame budget matching ESP32 32KB pool and encodes crisp RGBA frame', () async {
+    test('uses 15.5KB frame budget for low-latency ESP32 Wi-Fi TCP and encodes crisp RGBA frame', () async {
       final ble = BleService();
       final stream = EspStreamService(bleService: ble);
-      expect(stream.debugMaxJpegFrameBytes, 26500);
+      expect(stream.debugMaxJpegFrameBytes, 15500);
 
       // Build textured 144x208 map-like RGBA test image (roads + buildings)
       final canvas = img.Image(width: 144, height: 208, numChannels: 4);

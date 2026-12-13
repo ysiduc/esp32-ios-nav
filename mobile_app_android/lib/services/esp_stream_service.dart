@@ -506,6 +506,19 @@ class EspStreamService extends ChangeNotifier
     return elapsedSinceLastSendMs >= staleAckTimeoutMs;
   }
 
+  Uint8List? _reusableFootMask;
+
+  Uint8List _acquireReusableFootMask(int size) {
+    final existing = _reusableFootMask;
+    if (existing != null && existing.length == size) {
+      existing.fillRange(0, size, 0);
+      return existing;
+    }
+    final created = Uint8List(size);
+    _reusableFootMask = created;
+    return created;
+  }
+
   img.Image _acquireReusableCpuFrame(int w, int h) {
     final existing = _reusableCpuFrame;
     if (existing != null &&
@@ -826,7 +839,10 @@ class EspStreamService extends ChangeNotifier
           bleService.cancelActiveBleJpegTransfer();
           bleService.setBleMapStreamSuppressingNavJson(false);
           _bleNavFullStreamInitialized = false;
-          if (!_isDisposed && _isStreaming && !_isCapturing) {
+          if (!_isDisposed &&
+              _isStreaming &&
+              !_isCapturing &&
+              DateTime.now().difference(_lastTcpSendTime).inMilliseconds >= 22) {
             scheduleMicrotask(_renderAndStreamHeadlessFrame);
           }
         }
@@ -1340,10 +1356,10 @@ class EspStreamService extends ChangeNotifier
 
   /// Max JPEG payload bytes allowed for active transport
   int get _maxJpegFrameBytes {
-    // ESP32 framePool supports up to 32,768 bytes per frame; allow crisp JPEGs without 0.40 crush.
-    if (_tcpApSocket != null) return 26500;
-    if (_wsClients.isEmpty) return 26500;
-    return 22500;
+    // Keep JPEG frames <= 15.5 KB for fast TCP airtime & crisp TJpgDec SPI-DMA cadence.
+    if (_tcpApSocket != null) return 15500;
+    if (_wsClients.isEmpty) return 15500;
+    return 14000;
   }
 
   @visibleForTesting
@@ -1589,7 +1605,7 @@ class EspStreamService extends ChangeNotifier
         var res = await _locationChannel.invokeMethod<Uint8List>('compressRgbaToJpeg', args);
         if (res != null && res.length > maxBytes) {
           final List<double> ladder = maxBytes <= 4000
-              ? const [0.34, 0.28, 0.24, 0.20, 0.16, 0.12]
+              ? const [0.26, 0.22, 0.18, 0.14, 0.10, 0.08]
               : (maxBytes <= 10500
                   ? const [0.52, 0.44, 0.36, 0.28, 0.22, 0.18, 0.14, 0.10]
                   : const [0.78, 0.70, 0.62, 0.54, 0.46, 0.38, 0.30, 0.22]);
@@ -1622,7 +1638,7 @@ class EspStreamService extends ChangeNotifier
     var jpg = Uint8List.fromList(img.encodeJpg(imgImage, quality: quality));
     if (jpg.length > maxBytes) {
       final List<int> ladder = maxBytes <= 4000
-          ? const [34, 28, 24, 20, 16, 12]
+          ? const [26, 22, 18, 14, 10, 8]
           : (maxBytes <= 10500
               ? const [52, 44, 36, 28, 22, 18, 14, 10]
               : const [78, 70, 62, 54, 46, 38, 30, 22]);
@@ -1756,7 +1772,7 @@ class EspStreamService extends ChangeNotifier
       final bool fastBle = bleService.espSupportsBleScale;
       final int minBleIntervalMs = route == MapStreamRoute.bleWifiStallAssist
           ? 350
-          : (isNav ? (fastBle ? 30 : 75) : (fastBle ? 220 : 650));
+          : (isNav ? (fastBle ? 10 : 50) : (fastBle ? 180 : 550));
       if (nowCheck.difference(_lastBleFrameSentAt).inMilliseconds < minBleIntervalMs) {
         return;
       }
@@ -1796,7 +1812,7 @@ class EspStreamService extends ChangeNotifier
           ? bleService.bleMaxJpegBytes(isNav: isNav, halfRes: useBleHalfRes)
           : null;
       final int? initialQualityOverride = useBleBudget
-          ? (useBleHalfRes ? (isNav ? 40 : 46) : (isNav ? 48 : 58))
+          ? (useBleHalfRes ? (isNav ? 30 : 38) : (isNav ? 48 : 58))
           : null;
 
       final userPos = navManager?.currentLocation ?? const LatLng(20.9832, 105.8425);
@@ -1839,7 +1855,7 @@ class EspStreamService extends ChangeNotifier
               rawBytes,
               w,
               h,
-              quality: initialQualityOverride ?? 74,
+              quality: initialQualityOverride ?? 72,
               maxBytesOverride: maxBytesOverride,
               outputWidth: bleOut?.width,
               outputHeight: bleOut?.height,
@@ -2315,7 +2331,7 @@ class EspStreamService extends ChangeNotifier
           _frameRawRgbaView(frame, w, h),
           w,
           h,
-          quality: initialQualityOverride ?? 74,
+          quality: initialQualityOverride ?? 72,
           maxBytesOverride: maxBytesOverride,
           outputWidth: outputWidth,
           outputHeight: outputHeight,
@@ -2446,7 +2462,7 @@ class EspStreamService extends ChangeNotifier
         _frameRawRgbaView(frame, w, h),
         w,
         h,
-        quality: initialQualityOverride ?? 74,
+        quality: initialQualityOverride ?? 72,
         maxBytesOverride: maxBytesOverride,
         outputWidth: outputWidth,
         outputHeight: outputHeight,
@@ -2578,7 +2594,7 @@ class EspStreamService extends ChangeNotifier
         const int extrude = 8;
         final bool hasTiles3d = !isDark;
         final int fh = h + extrude + 1;
-        final Uint8List foot = Uint8List(w * fh);
+        final Uint8List foot = _acquireReusableFootMask(w * fh);
 
         final int baseR = isDark ? 11 : 240;
         final int baseG = isDark ? 17 : 243;
@@ -2697,7 +2713,7 @@ class EspStreamService extends ChangeNotifier
         isDark: isDark,
       );
 
-      final int targetQuality = initialQualityOverride ?? 72;
+      final int targetQuality = initialQualityOverride ?? 70;
       if (Platform.isIOS || Platform.isAndroid) {
         final rawRgba = _frameRawRgbaView(frame, w, h);
         final nativeJpg = await _compressRgbaToJpeg(
@@ -2735,7 +2751,7 @@ class EspStreamService extends ChangeNotifier
       var jpg = Uint8List.fromList(img.encodeJpg(encodeFrame, quality: targetQuality));
       if (jpg.length > maxBytes) {
         final List<int> ladder = maxBytes <= 4000
-            ? const [34, 28, 24, 20, 16, 12]
+            ? const [26, 22, 18, 14, 10, 8]
             : (maxBytes <= 10500
                 ? const [52, 44, 36, 28, 22, 18, 14, 10]
                 : const [66, 60, 54, 46, 38, 30, 22]);
@@ -2802,7 +2818,7 @@ class EspStreamService extends ChangeNotifier
       if (_tcpInFlightFrames >= maxTcpInFlightFrames && elapsed >= staleAckTimeoutMs) {
         _tcpInFlightFrames = 0;
       }
-      if (elapsed < 16) {
+      if (elapsed < 22) {
         return;
       }
       _sendPacketOverTcpAp(tcpSock, jpegBytes);
@@ -2815,7 +2831,7 @@ class EspStreamService extends ChangeNotifier
       if (!_wsReadyForNextFrame && elapsedSinceLastWs < 650) {
         return;
       }
-      if (elapsedSinceLastWs < 16) {
+      if (elapsedSinceLastWs < 22) {
         return;
       }
 

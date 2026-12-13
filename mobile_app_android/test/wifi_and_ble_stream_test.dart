@@ -74,7 +74,7 @@ void main() {
         navRgba,
         320,
         216,
-        quality: 40,
+        quality: 30,
         outputWidth: 160,
         outputHeight: 108,
         maxBytesOverride: BleService.computeBleMaxJpegBytes(
@@ -84,7 +84,7 @@ void main() {
         ),
       );
       expect(jpgNav, isNotNull);
-      expect(jpgNav!.length, lessThanOrEqualTo(2600));
+      expect(jpgNav!.length, lessThanOrEqualTo(1850));
       final decodedNav = img.decodeJpg(jpgNav)!;
       expect(decodedNav.width, 160);
       expect(decodedNav.height, 108);
@@ -101,7 +101,7 @@ void main() {
         standbyRgba,
         144,
         224,
-        quality: 46,
+        quality: 38,
         outputWidth: 72,
         outputHeight: 112,
         maxBytesOverride: BleService.computeBleMaxJpegBytes(
@@ -111,10 +111,63 @@ void main() {
         ),
       );
       expect(jpgStandby, isNotNull);
-      expect(jpgStandby!.length, lessThanOrEqualTo(1900));
+      expect(jpgStandby!.length, lessThanOrEqualTo(1350));
       final decodedStandby = img.decodeJpg(jpgStandby)!;
       expect(decodedStandby.width, 72);
       expect(decodedStandby.height, 112);
+
+      stream.dispose();
+      ble.dispose();
+    });
+
+    test('uses Write-With-Response on final chunk & caps Wi-Fi TCP frames <= 15500 B', () async {
+      expect(
+        BleService.shouldUseWriteWithoutResponseForChunk(
+          chunkIndex: 0,
+          totalChunks: 4,
+          supportsWrite: true,
+          supportsWriteWithoutResponse: true,
+        ),
+        isTrue,
+      );
+      expect(
+        BleService.shouldUseWriteWithoutResponseForChunk(
+          chunkIndex: 3,
+          totalChunks: 4,
+          supportsWrite: true,
+          supportsWriteWithoutResponse: true,
+        ),
+        isFalse,
+      );
+      expect(
+        BleService.shouldUseWriteWithoutResponseForChunk(
+          chunkIndex: 0,
+          totalChunks: 1,
+          supportsWrite: false,
+          supportsWriteWithoutResponse: true,
+        ),
+        isTrue,
+      );
+      expect(
+        BleService.computeBleMaxJpegBytes(mtu: 512, isNav: true, halfRes: true),
+        2400,
+      );
+
+      final ble = BleService();
+      final stream = EspStreamService(bleService: ble);
+      expect(stream.debugMaxJpegFrameBytes, lessThanOrEqualTo(15500));
+      final navImg = img.Image(width: 320, height: 216, numChannels: 4);
+      final rng = math.Random(42);
+      for (int y = 0; y < 216; y++) {
+        for (int x = 0; x < 320; x++) {
+          final n = rng.nextInt(32);
+          navImg.setPixelRgba(x, y, 160 + n, 175 + n, 195 + n, 255);
+        }
+      }
+      final navRgba = Uint8List.fromList(navImg.getBytes(order: img.ChannelOrder.rgba));
+      final wifiJpg = await stream.debugCompressRgbaToJpeg(navRgba, 320, 216, quality: 70);
+      expect(wifiJpg, isNotNull);
+      expect(wifiJpg!.length, lessThanOrEqualTo(15500));
 
       stream.dispose();
       ble.dispose();

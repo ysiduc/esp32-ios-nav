@@ -957,14 +957,29 @@ class BleService extends ChangeNotifier {
     final int target;
     if (halfRes) {
       target = mtu >= 247
-          ? (isNav ? 3400 : 2400)
-          : (mtu >= 185 ? (isNav ? 2600 : 1900) : (isNav ? 2000 : 1500));
+          ? (isNav ? 2400 : 1700)
+          : (mtu >= 185 ? (isNav ? 1850 : 1350) : (isNav ? 1450 : 1100));
     } else {
       target = mtu >= 247
           ? (isNav ? 9500 : 6000)
           : (mtu >= 185 ? (isNav ? 6800 : 5000) : (isNav ? 4500 : 3500));
     }
     return target < maxByChunks ? target : maxByChunks;
+  }
+
+  /// Uses Write-With-Response on the final chunk as a backpressure barrier so CoreBluetooth
+  /// never queues multiple stale map frames while streaming chunks 0..N-2 with WriteWithoutResponse.
+  @visibleForTesting
+  static bool shouldUseWriteWithoutResponseForChunk({
+    required int chunkIndex,
+    required int totalChunks,
+    required bool supportsWrite,
+    required bool supportsWriteWithoutResponse,
+  }) {
+    if (chunkIndex == totalChunks - 1 && supportsWrite) {
+      return false;
+    }
+    return supportsWriteWithoutResponse;
   }
 
   int bleMaxJpegBytes({required bool isNav, bool? halfRes}) =>
@@ -1025,16 +1040,23 @@ class BleService extends ChangeNotifier {
     _bleJpegFrameSeq = (_bleJpegFrameSeq + 1) & 0xFF;
     _isSendingBleJpeg = true;
     _cancelBleJpegRequested = false;
-    final useWithoutResponse = _writeCharacteristic!.properties.writeWithoutResponse;
+    final supportsWrite = _writeCharacteristic!.properties.write;
+    final supportsWriteNr = _writeCharacteristic!.properties.writeWithoutResponse;
     final mtu = currentMtu;
     try {
       for (var i = 0; i < packets.length; i++) {
         final char = _writeCharacteristic;
         if (!_isConnected || char == null || _cancelBleJpegRequested) return false;
-        await char.write(packets[i], withoutResponse: useWithoutResponse);
+        final chunkWithoutResponse = shouldUseWriteWithoutResponseForChunk(
+          chunkIndex: i,
+          totalChunks: packets.length,
+          supportsWrite: supportsWrite,
+          supportsWriteWithoutResponse: supportsWriteNr,
+        );
+        await char.write(packets[i], withoutResponse: chunkWithoutResponse);
         _lastTxTime = DateTime.now();
         if (i + 1 < packets.length) {
-          if (mtu < 185 && useWithoutResponse) {
+          if (mtu < 185 && chunkWithoutResponse) {
             await Future<void>.delayed(const Duration(milliseconds: 1));
           } else if (i % 12 == 11) {
             await Future<void>.delayed(Duration.zero);

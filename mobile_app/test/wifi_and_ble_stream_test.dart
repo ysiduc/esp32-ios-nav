@@ -43,15 +43,16 @@ void main() {
       return Uint8List.fromList(canvas.getBytes(order: img.ChannelOrder.rgba));
     }
 
-    test('keeps complex 320x216 Màn 3 frame within <= 26500 B for Wi-Fi TCP and never > 32700 B', () async {
+    test('keeps complex 320x216 Màn 3 frame within <= 15500 B for low-latency Wi-Fi TCP', () async {
       final ble = BleService();
       final stream = EspStreamService(bleService: ble);
+      expect(stream.debugMaxJpegFrameBytes, lessThanOrEqualTo(15500));
       final rgba = buildDense320x216Rgba();
 
-      final jpg = await stream.debugCompressRgbaToJpeg(rgba, 320, 216, quality: 86);
+      final jpg = await stream.debugCompressRgbaToJpeg(rgba, 320, 216, quality: 70);
       expect(jpg, isNotNull);
       expect(jpg!.length, greaterThan(0));
-      expect(jpg.length, lessThanOrEqualTo(26500));
+      expect(jpg.length, lessThanOrEqualTo(15500));
       expect(jpg.length, lessThanOrEqualTo(32700));
       expect(jpg[0], 0xFF);
       expect(jpg[1], 0xD8);
@@ -400,7 +401,7 @@ void main() {
         navRgba,
         320,
         216,
-        quality: 40,
+        quality: 30,
         outputWidth: 160,
         outputHeight: 108,
         maxBytesOverride: BleService.computeBleMaxJpegBytes(
@@ -410,7 +411,7 @@ void main() {
         ),
       );
       expect(jpgNav, isNotNull);
-      expect(jpgNav!.length, lessThanOrEqualTo(2600));
+      expect(jpgNav!.length, lessThanOrEqualTo(1850));
       final decodedNav = img.decodeJpg(jpgNav)!;
       expect(decodedNav.width, 160);
       expect(decodedNav.height, 108);
@@ -427,7 +428,7 @@ void main() {
         standbyRgba,
         144,
         224,
-        quality: 46,
+        quality: 38,
         outputWidth: 72,
         outputHeight: 112,
         maxBytesOverride: BleService.computeBleMaxJpegBytes(
@@ -437,13 +438,51 @@ void main() {
         ),
       );
       expect(jpgStandby, isNotNull);
-      expect(jpgStandby!.length, lessThanOrEqualTo(1900));
+      expect(jpgStandby!.length, lessThanOrEqualTo(1350));
       final decodedStandby = img.decodeJpg(jpgStandby)!;
       expect(decodedStandby.width, 72);
       expect(decodedStandby.height, 112);
 
       stream.dispose();
       ble.dispose();
+    });
+
+    test('uses Write-With-Response on final chunk only when write is supported to prevent BLE queue lag', () {
+      expect(
+        BleService.shouldUseWriteWithoutResponseForChunk(
+          chunkIndex: 0,
+          totalChunks: 4,
+          supportsWrite: true,
+          supportsWriteWithoutResponse: true,
+        ),
+        isTrue,
+      );
+      expect(
+        BleService.shouldUseWriteWithoutResponseForChunk(
+          chunkIndex: 3,
+          totalChunks: 4,
+          supportsWrite: true,
+          supportsWriteWithoutResponse: true,
+        ),
+        isFalse,
+      );
+      expect(
+        BleService.shouldUseWriteWithoutResponseForChunk(
+          chunkIndex: 0,
+          totalChunks: 1,
+          supportsWrite: false,
+          supportsWriteWithoutResponse: true,
+        ),
+        isTrue,
+      );
+      expect(
+        BleService.computeBleMaxJpegBytes(mtu: 512, isNav: true, halfRes: true),
+        2400,
+      );
+      expect(
+        BleService.computeBleMaxJpegBytes(mtu: 185, isNav: false, halfRes: true),
+        1350,
+      );
     });
   });
 

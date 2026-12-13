@@ -410,9 +410,9 @@ class MainActivity : FlutterActivity() {
                     val height = (args?.get("height") as? Number)?.toInt() ?: 0
                     val rawQuality = (args?.get("quality") as? Number)?.toDouble() ?: 0.85
                     val quality = if (rawQuality <= 1.0) {
-                        (rawQuality * 100.0).toInt().coerceIn(10, 100)
+                        (rawQuality * 100.0).toInt().coerceIn(8, 100)
                     } else {
-                        rawQuality.toInt().coerceIn(10, 100)
+                        rawQuality.toInt().coerceIn(8, 100)
                     }
                     val isDark = (args?.get("isDark") as? Boolean) ?: false
                     val outputWidth = (args?.get("outputWidth") as? Number)?.toInt()
@@ -1861,7 +1861,7 @@ class MainActivity : FlutterActivity() {
         var bytes = out.toByteArray()
         if (maxBytes != null && maxBytes > 0 && bytes.size > maxBytes) {
             val ladder = when {
-                maxBytes <= 4000 -> intArrayOf(34, 28, 24, 20, 16, 12)
+                maxBytes <= 4000 -> intArrayOf(26, 22, 18, 14, 10, 8)
                 maxBytes <= 10500 -> intArrayOf(52, 44, 36, 28, 22, 18, 14, 10)
                 else -> intArrayOf(78, 70, 62, 54, 46, 38, 30, 22)
             }

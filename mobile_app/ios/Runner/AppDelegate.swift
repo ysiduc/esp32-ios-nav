@@ -15,6 +15,7 @@ import UniformTypeIdentifiers
   private var isChannelSetup = false
   private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
   private var zipPickerDelegate: ZipDocumentPickerDelegate?
+  private let jpegEncodeQueue = DispatchQueue(label: "com.ysiduc.esp32nav.jpeg", qos: .userInteractive)
 
   // CallKit observer - theo dõi cuộc gọi
   private var callObserver: CXCallObserver?
@@ -179,79 +180,86 @@ import UniformTypeIdentifiers
         let outputWidth = args["outputWidth"] as? Int
         let outputHeight = args["outputHeight"] as? Int
         let maxBytes = args["maxBytes"] as? Int
+        let roadLabels = args["roadLabels"] as? [[String: Any]]
+        let hud = args["hud"] as? [String: Any]
+        let isDark = (args["isDark"] as? Bool) ?? false
         let data = rgbaTyped.data
-        let bitsPerComponent = 8
-        let bytesPerRow = width * 4
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-        if let provider = CGDataProvider(data: data as CFData),
-           let cgImage = CGImage(
-             width: width,
-             height: height,
-             bitsPerComponent: bitsPerComponent,
-             bitsPerPixel: 32,
-             bytesPerRow: bytesPerRow,
-             space: colorSpace,
-             bitmapInfo: bitmapInfo,
-             provider: provider,
-             decode: nil,
-             shouldInterpolate: false,
-             intent: .defaultIntent
-           ) {
-          var finalImage = UIImage(cgImage: cgImage)
-          let roadLabels = args["roadLabels"] as? [[String: Any]]
-          let isDark = (args["isDark"] as? Bool) ?? false
-          if let hud = args["hud"] as? [String: Any] {
-            finalImage = Self.drawNavigationHud(
-              baseImage: finalImage,
-              hud: hud,
-              roadLabels: roadLabels,
-              isDark: isDark,
-              width: CGFloat(width),
-              height: CGFloat(height)
-            )
-          } else if let labels = roadLabels, !labels.isEmpty {
-            finalImage = Self.drawRoadLabelsOnImage(
-              baseImage: finalImage,
-              labels: labels,
-              isDark: isDark,
-              width: CGFloat(width),
-              height: CGFloat(height)
-            )
-          }
-          if let outW = outputWidth, let outH = outputHeight,
-             outW > 0, outH > 0, (outW != width || outH != height) {
-            let targetSize = CGSize(width: CGFloat(outW), height: CGFloat(outH))
-            UIGraphicsBeginImageContextWithOptions(targetSize, true, 1.0)
-            if let resizeCtx = UIGraphicsGetCurrentContext() {
-              resizeCtx.interpolationQuality = .medium
-            }
-            finalImage.draw(in: CGRect(origin: .zero, size: targetSize))
-            if let scaled = UIGraphicsGetImageFromCurrentImageContext() {
-              finalImage = scaled
-            }
-            UIGraphicsEndImageContext()
-          }
-          if var jpegData = finalImage.jpegData(compressionQuality: CGFloat(quality)) {
-            if let limit = maxBytes, limit > 0, jpegData.count > limit {
-              let ladder: [Double] = limit <= 4000
-                ? [0.34, 0.28, 0.24, 0.20, 0.16, 0.12]
-                : (limit <= 10500
-                    ? [0.52, 0.44, 0.36, 0.28, 0.22, 0.18, 0.14, 0.10]
-                    : [0.78, 0.70, 0.62, 0.54, 0.46, 0.38, 0.30, 0.22])
-              for fallbackQ in ladder {
-                if quality <= fallbackQ { continue }
-                if let candidate = finalImage.jpegData(compressionQuality: CGFloat(fallbackQ)) {
-                  jpegData = candidate
-                  if candidate.count <= limit { break }
+        jpegEncodeQueue.async {
+          autoreleasepool {
+            let bitsPerComponent = 8
+            let bytesPerRow = width * 4
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+            var encodedResult: FlutterStandardTypedData? = nil
+            if let provider = CGDataProvider(data: data as CFData),
+               let cgImage = CGImage(
+                 width: width,
+                 height: height,
+                 bitsPerComponent: bitsPerComponent,
+                 bitsPerPixel: 32,
+                 bytesPerRow: bytesPerRow,
+                 space: colorSpace,
+                 bitmapInfo: bitmapInfo,
+                 provider: provider,
+                 decode: nil,
+                 shouldInterpolate: false,
+                 intent: .defaultIntent
+               ) {
+              var finalImage = UIImage(cgImage: cgImage)
+              if let hudData = hud {
+                finalImage = Self.drawNavigationHud(
+                  baseImage: finalImage,
+                  hud: hudData,
+                  roadLabels: roadLabels,
+                  isDark: isDark,
+                  width: CGFloat(width),
+                  height: CGFloat(height)
+                )
+              } else if let labels = roadLabels, !labels.isEmpty {
+                finalImage = Self.drawRoadLabelsOnImage(
+                  baseImage: finalImage,
+                  labels: labels,
+                  isDark: isDark,
+                  width: CGFloat(width),
+                  height: CGFloat(height)
+                )
+              }
+              if let outW = outputWidth, let outH = outputHeight,
+                 outW > 0, outH > 0, (outW != width || outH != height) {
+                let targetSize = CGSize(width: CGFloat(outW), height: CGFloat(outH))
+                UIGraphicsBeginImageContextWithOptions(targetSize, true, 1.0)
+                if let resizeCtx = UIGraphicsGetCurrentContext() {
+                  resizeCtx.interpolationQuality = .medium
                 }
+                finalImage.draw(in: CGRect(origin: .zero, size: targetSize))
+                if let scaled = UIGraphicsGetImageFromCurrentImageContext() {
+                  finalImage = scaled
+                }
+                UIGraphicsEndImageContext()
+              }
+              if var jpegData = finalImage.jpegData(compressionQuality: CGFloat(quality)) {
+                if let limit = maxBytes, limit > 0, jpegData.count > limit {
+                  let ladder: [Double] = limit <= 4000
+                    ? [0.26, 0.22, 0.18, 0.14, 0.10, 0.08]
+                    : (limit <= 10500
+                        ? [0.52, 0.44, 0.36, 0.28, 0.22, 0.18, 0.14, 0.10]
+                        : [0.78, 0.70, 0.62, 0.54, 0.46, 0.38, 0.30, 0.22])
+                  for fallbackQ in ladder {
+                    if quality <= fallbackQ { continue }
+                    if let candidate = finalImage.jpegData(compressionQuality: CGFloat(fallbackQ)) {
+                      jpegData = candidate
+                      if candidate.count <= limit { break }
+                    }
+                  }
+                }
+                encodedResult = FlutterStandardTypedData(bytes: jpegData)
               }
             }
-            result(FlutterStandardTypedData(bytes: jpegData))
-            return
+            DispatchQueue.main.async {
+              result(encodedResult)
+            }
           }
         }
-        result(nil)
       case "renderMapSnapshot":
         guard let args = call.arguments as? [String: Any],
               let lat = args["lat"] as? Double,

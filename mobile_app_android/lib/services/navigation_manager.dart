@@ -1786,13 +1786,19 @@ class NavigationManager extends ChangeNotifier {
   /// Giúp vị trí xe, vạch dẫn đường và góc xoay camera trôi mượt 30-60 FPS giữa các lần cập nhật GPS 1Hz
   void _startSmoothMotionLoop() {
     _smoothMotionTimer?.cancel();
+    var lastMotionTickAt = DateTime.now();
     _smoothMotionTimer = Timer.periodic(const Duration(milliseconds: 33), (_) {
       if (_isSimulating) return;
+
+      final now = DateTime.now();
+      final double dtSec =
+          (now.difference(lastMotionTickAt).inMicroseconds / 1000000.0)
+              .clamp(0.01, 0.10);
+      lastMotionTickAt = now;
 
       // 30 FPS dead-reckoning & heading glide for external Google Maps stream mode
       if (!_isNavigating) {
         if (!_externalBleNavMode || _currentLocation == null) return;
-        final now = DateTime.now();
         final msSinceGps = now.difference(_lastGpsFixTime).inMilliseconds;
         final double leadFromRawM = (_rawGpsLocation != null && _targetLocation != null)
             ? const Distance().as(LengthUnit.Meter, _rawGpsLocation!, _targetLocation!)
@@ -1801,7 +1807,7 @@ class NavigationManager extends ChangeNotifier {
             msSinceGps < 1000 &&
             _targetLocation != null &&
             leadFromRawM < 12.0) {
-          final double stepMeters = (_currentSpeedKmh / 3.6) * 0.033 * 0.85;
+          final double stepMeters = (_currentSpeedKmh / 3.6) * dtSec * 0.96;
           final double brgRad = effectiveHeading * (math.pi / 180.0);
           final double latRad = _targetLocation!.latitude * (math.pi / 180.0);
           final double dLat = (stepMeters * math.cos(brgRad)) / 111320.0;
@@ -1817,11 +1823,18 @@ class NavigationManager extends ChangeNotifier {
           if (distDelta > 45.0) {
             _currentLocation = _targetLocation;
           } else if (distDelta > 0.05) {
-            _currentLocation = _lerpLatLng(_currentLocation!, _targetLocation!, 0.30);
+            final double posAlpha = (1.0 - math.exp(-dtSec / 0.10)).clamp(0.12, 0.55);
+            _currentLocation = _lerpLatLng(_currentLocation!, _targetLocation!, posAlpha);
           }
         }
         if (_hasHeadingLock) {
-          _smoothedHeading = _lerpAngleDeg(_smoothedHeading, _targetHeading, 0.22, maxStepDeg: 10.0);
+          final double headAlpha = (1.0 - math.exp(-dtSec / 0.20)).clamp(0.08, 0.35);
+          _smoothedHeading = _lerpAngleDeg(
+            _smoothedHeading,
+            _targetHeading,
+            headAlpha,
+            maxStepDeg: (180.0 * dtSec).clamp(2.0, 10.0),
+          );
         }
         onLocationChanged?.call(_currentLocation!, effectiveHeading);
         if (now.difference(_lastUiNotifyTime).inMilliseconds >= 200) {
@@ -1835,7 +1848,6 @@ class NavigationManager extends ChangeNotifier {
       final pts = _activeRoute!.polylinePoints;
       if (pts.length < 2 || _currentLocation == null) return;
 
-      final now = DateTime.now();
       final msSinceGps = now.difference(_lastGpsFixTime).inMilliseconds;
       final double snapLimit = computeAdaptiveSnapLimitMeters(_gpsAccuracy);
       final bool courseKnown = _hasFreshGpsCourse(now) && _currentSpeedKmh >= 5.0;
@@ -1856,7 +1868,7 @@ class NavigationManager extends ChangeNotifier {
           msSinceGps < 1000 &&
           _targetLocation != null &&
           leadFromRawM < 12.0) {
-        final double stepMeters = (_currentSpeedKmh / 3.6) * 0.033 * 0.85;
+        final double stepMeters = (_currentSpeedKmh / 3.6) * dtSec * 0.96;
         final adv = _advanceAlongPolyline(
           pts,
           _closestPointIndex,
@@ -1883,7 +1895,8 @@ class NavigationManager extends ChangeNotifier {
         if (distDelta > 45.0) {
           _currentLocation = _targetLocation;
         } else if (distDelta > 0.05) {
-          final blended = _lerpLatLng(_currentLocation!, _targetLocation!, 0.32);
+          final double posAlpha = (1.0 - math.exp(-dtSec / 0.10)).clamp(0.12, 0.55);
+          final blended = _lerpLatLng(_currentLocation!, _targetLocation!, posAlpha);
           if (isOnRoute) {
             final proj = _projectPointOnSegment(
               blended,
@@ -1899,7 +1912,13 @@ class NavigationManager extends ChangeNotifier {
 
       // 3. Làm mượt góc xoay camera (_smoothedHeading -> _targetHeading) với giới hạn góc xoay tối đa
       if (_hasHeadingLock) {
-        _smoothedHeading = _lerpAngleDeg(_smoothedHeading, _targetHeading, 0.14, maxStepDeg: 4.5);
+        final double headAlpha = (1.0 - math.exp(-dtSec / 0.20)).clamp(0.08, 0.35);
+        _smoothedHeading = _lerpAngleDeg(
+          _smoothedHeading,
+          _targetHeading,
+          headAlpha,
+          maxStepDeg: (140.0 * dtSec).clamp(2.0, 6.0),
+        );
       } else {
         _smoothedHeading = _targetHeading;
         _hasHeadingLock = true;
