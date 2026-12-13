@@ -15,7 +15,7 @@ import UniformTypeIdentifiers
   private var isChannelSetup = false
   private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
   private var zipPickerDelegate: ZipDocumentPickerDelegate?
-  private let jpegEncodeQueue = DispatchQueue(label: "com.ysiduc.esp32nav.jpeg", qos: .userInteractive)
+  private static let jpegEncodeQueue = DispatchQueue(label: "com.ysiduc.esp32nav.jpeg", qos: .userInteractive)
 
   // CallKit observer - theo dõi cuộc gọi
   private var callObserver: CXCallObserver?
@@ -184,7 +184,7 @@ import UniformTypeIdentifiers
         let hud = args["hud"] as? [String: Any]
         let isDark = (args["isDark"] as? Bool) ?? false
         let data = rgbaTyped.data
-        jpegEncodeQueue.async {
+        AppDelegate.jpegEncodeQueue.async {
           autoreleasepool {
             let bitsPerComponent = 8
             let bytesPerRow = width * 4
