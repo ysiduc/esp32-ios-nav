@@ -5,6 +5,11 @@ import UIKit
 public final class SunflowerRuntime: NSObject {
   private static var bootstrapped = false
 
+  @objc public static func startHlpEarly() {
+    SFConfig.shared.ensureWazeModHlpHost()
+    SFWazeHlpServer.shared.start()
+  }
+
   @objc public static func bootstrap() {
     guard !bootstrapped else { return }
     bootstrapped = true
@@ -43,6 +48,20 @@ final class SFHudBridge {
     SFBleManager.shared.onWifiStatusChanged = { _, status, ip, _ in
       if status == "connected" && !ip.isEmpty {
         SFTcpStreamClient.shared.ensureConnectedIfNeeded()
+      }
+    }
+    SFBleManager.shared.onConnectedChanged = { [weak self] connected in
+      if connected {
+        self?.lock.lock()
+        self?.lastNavSent = nil
+        self?.lock.unlock()
+      }
+    }
+    SFTcpStreamClient.shared.onConnectedChanged = { [weak self] connected in
+      if connected {
+        self?.lock.lock()
+        self?.lastNavSent = nil
+        self?.lock.unlock()
       }
     }
 
@@ -98,7 +117,7 @@ final class SFHudBridge {
     }
 
     let telemetry = SFWazeHlpServer.shared.snapshot()
-    let isNav = telemetry.isNavigating
+    let isNav = telemetry.isNavigating || cfg.forceNavScreen3
     let location = SFLocationTracker.shared.interpolatedSnapshot()
 
     if !cfg.enabled {
@@ -141,6 +160,9 @@ final class SFHudBridge {
     let now = Date()
     switch route {
     case .wifi:
+      if SFBleManager.shared.isSendingJpeg {
+        SFBleManager.shared.cancelActiveJpeg()
+      }
       setRouteLabel(SFTcpStreamClient.shared.isTcpConnected ? "Wi-Fi TCP (\(SFTcpStreamClient.shared.activeHost))" : "Wi-Fi WS")
       let minInterval = 1.0 / Double(max(5, cfg.fps))
       if now.timeIntervalSince(lastBleFrameAt) < minInterval && !SFTcpStreamClient.shared.canSendFrame() {

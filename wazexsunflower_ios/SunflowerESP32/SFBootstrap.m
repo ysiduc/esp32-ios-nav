@@ -10,7 +10,19 @@ static void SunflowerESP32Bootstrap(void) {
       [defaults synchronize];
     }
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+      Class runtimeClass = NSClassFromString(@"SunflowerRuntime");
+      SEL earlySel = NSSelectorFromString(@"startHlpEarly");
+      if (runtimeClass != Nil && [runtimeClass respondsToSelector:earlySel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [runtimeClass performSelector:earlySel];
+#pragma clang diagnostic pop
+      }
+    });
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
       Class runtimeClass = NSClassFromString(@"SunflowerRuntime");
       SEL sel = NSSelectorFromString(@"bootstrap");

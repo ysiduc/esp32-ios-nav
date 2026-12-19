@@ -80,6 +80,7 @@ final class SFConfig {
     static let hotspotPass = "sunflower.hotspotPass"
     static let showFloatingButton = "sunflower.showFloatingButton"
     static let lastEspStaIp = "sunflower.lastEspStaIp"
+    static let forceNavScreen3 = "sunflower.forceNavScreen3"
     static let hlpHost = "WazeMod.hud.host"
   }
 
@@ -102,7 +103,8 @@ final class SFConfig {
       Keys.hotspotSsid: "",
       Keys.hotspotPass: "",
       Keys.showFloatingButton: true,
-      Keys.lastEspStaIp: ""
+      Keys.lastEspStaIp: "",
+      Keys.forceNavScreen3: false
     ])
   }
 
@@ -262,6 +264,11 @@ final class SFConfig {
   var lastEspStaIp: String {
     get { lock.lock(); defer { lock.unlock() }; return defaults.string(forKey: Keys.lastEspStaIp) ?? "" }
     set { lock.lock(); defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.lastEspStaIp); lock.unlock() }
+  }
+
+  var forceNavScreen3: Bool {
+    get { lock.lock(); defer { lock.unlock() }; return defaults.bool(forKey: Keys.forceNavScreen3) }
+    set { lock.lock(); defaults.set(newValue, forKey: Keys.forceNavScreen3); lock.unlock(); notifyChanged() }
   }
 
   func ensureWazeModHlpHost() {

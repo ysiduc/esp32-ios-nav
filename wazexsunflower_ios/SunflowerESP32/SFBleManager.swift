@@ -6,6 +6,7 @@ struct SFDiscoveredPeripheral {
   let name: String
   let rssi: Int
   let peripheral: CBPeripheral
+  let hasNavService: Bool
 }
 
 final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
@@ -14,7 +15,15 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
   static let stateChangedNotification = Notification.Name("SFBleStateChangedNotification")
   static let devicesChangedNotification = Notification.Name("SFBleDevicesChangedNotification")
 
-  private let queue = DispatchQueue(label: "com.ysiduc.sunflower.ble", qos: .userInitiated)
+  private static let serviceUUIDs: [CBUUID] = [
+    CBUUID(string: "FFE0"),
+    CBUUID(string: "0000FFE0-0000-1000-8000-00805F9B34FB"),
+    CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
+  ]
+
+  // Separate queues so sem.wait() in txQueue never deadlocks CBCentralManager delegate callbacks.
+  private let delegateQueue = DispatchQueue(label: "com.ysiduc.sunflower.ble.delegate", qos: .userInitiated)
+  private let txQueue = DispatchQueue(label: "com.ysiduc.sunflower.ble.tx", qos: .userInteractive)
   private var central: CBCentralManager?
   private var activePeripheral: CBPeripheral?
   private var writeChar: CBCharacteristic?
@@ -43,6 +52,7 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
   private var writeSemActive = false
 
   var onWifiStatusChanged: ((String, String, String, Bool?) -> Void)?
+  var onConnectedChanged: ((Bool) -> Void)?
 
   var isConnected: Bool { lock.lock(); defer { lock.unlock() }; return _isConnected && writeChar != nil }
   var isScanning: Bool { lock.lock(); defer { lock.unlock() }; return _isScanning }
@@ -63,27 +73,42 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
   func start() {
     guard central == nil else { return }
     let opts: [String: Any] = [
-      CBCentralManagerOptionShowPowerAlertKey: true,
-      CBCentralManagerOptionRestoreIdentifierKey: "com.ysiduc.sunflower.central"
+      CBCentralManagerOptionShowPowerAlertKey: false
     ]
-    central = CBCentralManager(delegate: self, queue: queue, options: opts)
-    SFTxRxLogger.shared.log("SYS", "Đã khởi tạo CoreBluetooth central")
+    central = CBCentralManager(delegate: self, queue: delegateQueue, options: opts)
+    SFTxRxLogger.shared.log("SYS", "Đã khởi tạo CoreBluetooth central (không restore ID)")
   }
 
   func discoveredDevices() -> [SFDiscoveredPeripheral] {
     lock.lock()
     defer { lock.unlock() }
     return discoveredMap.values.sorted { a, b in
-      let aMatch = a.name.lowercased().contains("hoa") || a.name.lowercased().contains("esp") || a.name.lowercased().contains("sunflower")
-      let bMatch = b.name.lowercased().contains("hoa") || b.name.lowercased().contains("esp") || b.name.lowercased().contains("sunflower")
+      let aMatch = a.hasNavService || Self.isLikelySunflowerName(a.name)
+      let bMatch = b.hasNavService || Self.isLikelySunflowerName(b.name)
       if aMatch != bMatch { return aMatch }
       return a.rssi > b.rssi
     }
   }
 
+  private static func isLikelySunflowerName(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    return lower.contains("hoa") || lower.contains("huong") || lower.contains("duong")
+      || lower.contains("esp") || lower.contains("sunflower") || lower.contains("ysiduc")
+  }
+
+  private static func isNavServiceUUID(_ uuid: CBUUID) -> Bool {
+    let s = uuid.uuidString.uppercased()
+    return s == "FFE0" || s.contains("FFE0") || s.contains("6E400001")
+  }
+
+  private static func isNavWriteCharUUID(_ uuid: CBUUID) -> Bool {
+    let s = uuid.uuidString.uppercased()
+    return s == "FFE1" || s.contains("FFE1") || s.contains("6E400002")
+  }
+
   func startScan() {
     guard let c = central, c.state == .poweredOn else {
-      SFTxRxLogger.shared.log("ERR", "Bluetooth chưa bật hoặc chưa sẵn sàng", isError: true)
+      SFTxRxLogger.shared.log("ERR", "Bluetooth chưa bật hoặc chưa sẵn sàng (state=\(central?.state.rawValue ?? -1))", isError: true)
       return
     }
     lock.lock()
@@ -92,26 +117,27 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     lock.unlock()
 
     // Check already system-connected peripherals (bonded via ANCS/AMS in iOS Settings)
-    let ffe0 = CBUUID(string: SFConfig.serviceFFE0)
-    let bonded = c.retrieveConnectedPeripherals(withServices: [ffe0])
+    let bonded = c.retrieveConnectedPeripherals(withServices: Self.serviceUUIDs)
     for p in bonded {
       let item = SFDiscoveredPeripheral(
         id: p.identifier,
         name: p.name ?? SFConfig.defaultBleName,
         rssi: -45,
-        peripheral: p
+        peripheral: p,
+        hasNavService: true
       )
       lock.lock()
       discoveredMap[p.identifier] = item
       lock.unlock()
+      SFTxRxLogger.shared.log("SYS", "Tìm thấy ESP32 đã ghép nối hệ thống: \(item.name)")
     }
 
     c.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
     notifyDevices()
     notifyState()
-    SFTxRxLogger.shared.log("SYS", "Đang quét thiết bị BLE...")
+    SFTxRxLogger.shared.log("SYS", "Đang quét thiết bị BLE (16-bit & 128-bit FFE0)...")
 
-    queue.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+    delegateQueue.asyncAfter(deadline: .now() + 8.0) { [weak self] in
       self?.stopScan()
     }
   }
@@ -136,8 +162,13 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     activePeripheral = peripheral
     peripheral.delegate = self
     SFConfig.shared.blePeripheralId = peripheral.identifier.uuidString
-    central?.connect(peripheral, options: nil)
-    SFTxRxLogger.shared.log("SYS", "Đang kết nối BLE tới \(connectedName)...")
+    if peripheral.state == .connected {
+      SFTxRxLogger.shared.log("SYS", "Thiết bị đã nối hệ thống, đang dò dịch vụ GATT...")
+      peripheral.discoverServices(nil)
+    } else {
+      central?.connect(peripheral, options: nil)
+      SFTxRxLogger.shared.log("SYS", "Đang kết nối BLE tới \(connectedName)...")
+    }
   }
 
   func disconnect() {
@@ -153,8 +184,7 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
 
   func tryAutoReconnect() {
     guard SFConfig.shared.enabled, !isConnected, let c = central, c.state == .poweredOn else { return }
-    let ffe0 = CBUUID(string: SFConfig.serviceFFE0)
-    let connected = c.retrieveConnectedPeripherals(withServices: [ffe0])
+    let connected = c.retrieveConnectedPeripherals(withServices: Self.serviceUUIDs)
     if let first = connected.first {
       connect(peripheral: first, displayName: first.name ?? SFConfig.shared.bleName)
       return
@@ -205,11 +235,11 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
 
   @discardableResult
   func sendRawString(_ text: String) -> Bool {
-    guard let p = activePeripheral, let ch = writeChar, isConnected,
+    guard let p = activePeripheral, let ch = writeChar,
           let data = text.data(using: .utf8) else {
       return false
     }
-    queue.async { [weak self] in
+    delegateQueue.async { [weak self] in
       guard let self = self else { return }
       let writeType: CBCharacteristicWriteType = ch.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
       p.writeValue(data, for: ch, type: writeType)
@@ -236,7 +266,7 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     lock.lock()
     _lastSentBattery = bat
     lock.unlock()
-    queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+    delegateQueue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
       self?.sendJson(["type": "DEVICE_QUERY"])
     }
   }
@@ -336,7 +366,7 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
   }
 
   /// Sends a compact half-res JPEG frame over BLE GATT using 0xAA 0xBB chunked framing.
-  /// Final chunk uses Write-With-Response (2s timeout) as backpressure barrier to avoid CoreBluetooth queue lag.
+  /// Runs on txQueue so waiting on Write-With-Response never blocks delegateQueue callbacks.
   func sendJpegFrameOverBle(_ jpegData: Data, completion: ((Bool) -> Void)? = nil) {
     guard isConnected, let p = activePeripheral, let ch = writeChar else {
       completion?(false)
@@ -369,7 +399,7 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     let supportsWriteNr = ch.properties.contains(.writeWithoutResponse)
     let bytes = [UInt8](jpegData)
 
-    queue.async { [weak self] in
+    txQueue.async { [weak self] in
       guard let self = self else { return }
       var ok = true
       defer {
@@ -455,7 +485,7 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
       return
     }
     let bytes = [UInt8](data)
-    queue.async { [weak self] in
+    txQueue.async { [weak self] in
       guard let self = self else { return }
       let writeType: CBCharacteristicWriteType = ch.properties.contains(.write) ? .withResponse : .withoutResponse
       for idx in 0..<totalChunks {
@@ -508,25 +538,17 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     notifyState()
   }
 
-  func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
-    if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
-       let first = peripherals.first {
-      activePeripheral = first
-      first.delegate = self
-      if first.state == .connected {
-        first.discoverServices([CBUUID(string: SFConfig.serviceFFE0)])
-      }
-    }
-  }
-
   func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
     let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
-    if advName.isEmpty && RSSI.intValue < -90 { return }
+    let advServices = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
+    let hasNavSvc = advServices.contains(where: { Self.isNavServiceUUID($0) })
+    if advName.isEmpty && !hasNavSvc && RSSI.intValue < -90 { return }
     let item = SFDiscoveredPeripheral(
       id: peripheral.identifier,
       name: advName.isEmpty ? "BLE \(peripheral.identifier.uuidString.prefix(6))" : advName,
       rssi: RSSI.intValue,
-      peripheral: peripheral
+      peripheral: peripheral,
+      hasNavService: hasNavSvc
     )
     lock.lock()
     discoveredMap[peripheral.identifier] = item
@@ -537,7 +559,7 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
   func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
     SFTxRxLogger.shared.log("RX", "Đã mở liên kết BLE tới \(peripheral.name ?? connectedName)")
     peripheral.delegate = self
-    peripheral.discoverServices([CBUUID(string: SFConfig.serviceFFE0)])
+    peripheral.discoverServices(nil)
   }
 
   func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
@@ -557,30 +579,53 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
       SFTxRxLogger.shared.log("ERR", "Dò service BLE lỗi: \(err.localizedDescription)", isError: true)
       return
     }
-    let charUuid = CBUUID(string: SFConfig.charFFE1)
-    for svc in peripheral.services ?? [] {
-      peripheral.discoverCharacteristics([charUuid], for: svc)
+    let services = peripheral.services ?? []
+    if services.isEmpty {
+      SFTxRxLogger.shared.log("ERR", "Thiết bị BLE không trả về service nào", isError: true)
+      return
+    }
+    for svc in services where Self.isNavServiceUUID(svc.uuid) {
+      peripheral.discoverCharacteristics(nil, for: svc)
+      return
+    }
+    for svc in services {
+      peripheral.discoverCharacteristics(nil, for: svc)
     }
   }
 
   func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-    let charUuid = CBUUID(string: SFConfig.charFFE1)
-    for ch in service.characteristics ?? [] {
-      if ch.uuid == charUuid {
-        writeChar = ch
-        if ch.properties.contains(.notify) {
-          peripheral.setNotifyValue(true, for: ch)
-        }
-        lock.lock()
-        _isConnected = true
-        _connectedName = peripheral.name ?? SFConfig.shared.bleName
-        lock.unlock()
-        SFTxRxLogger.shared.log("RX", "Sẵn sàng GATT FFE1 (MTU payload: \(maxWritePayloadSize()) B)")
-        notifyState()
-        sendAppConnect()
-        return
+    if let err = error {
+      SFTxRxLogger.shared.log("ERR", "Dò char BLE lỗi: \(err.localizedDescription)", isError: true)
+      return
+    }
+    let chars = service.characteristics ?? []
+    var selected: CBCharacteristic? = nil
+    for ch in chars {
+      let writable = ch.properties.contains(.write) || ch.properties.contains(.writeWithoutResponse)
+      guard writable else { continue }
+      if Self.isNavWriteCharUUID(ch.uuid) {
+        selected = ch
+        break
+      }
+      if selected == nil && !isConnected {
+        selected = ch
       }
     }
+    guard let ch = selected else { return }
+    if isConnected && writeChar?.uuid == ch.uuid { return }
+
+    writeChar = ch
+    if ch.properties.contains(.notify) {
+      peripheral.setNotifyValue(true, for: ch)
+    }
+    lock.lock()
+    _isConnected = true
+    _connectedName = peripheral.name ?? SFConfig.shared.bleName
+    lock.unlock()
+    SFTxRxLogger.shared.log("RX", "Sẵn sàng GATT \(ch.uuid.uuidString) trên \(_connectedName) (MTU payload: \(maxWritePayloadSize()) B)")
+    onConnectedChanged?(true)
+    notifyState()
+    sendAppConnect()
   }
 
   func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
@@ -652,6 +697,7 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     lock.unlock()
     sem?.signal()
     writeChar = nil
+    onConnectedChanged?(false)
     notifyState()
   }
 

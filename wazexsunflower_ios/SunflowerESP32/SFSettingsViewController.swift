@@ -180,7 +180,9 @@ final class SFSettingsViewController: UIViewController, UIDocumentPickerDelegate
     statusCard.addArrangedSubview(hl)
     statusCard.addArrangedSubview(makeSwitchRow(title: "Bật Sunflower ESP32", isOn: cfg.enabled, action: #selector(toggleEnabled(_:))))
     statusCard.addArrangedSubview(makeSwitchRow(title: "Stream Map qua BLE (khi mất/khựng Wi-Fi)", isOn: cfg.bleMapStream, action: #selector(toggleBleMapStream(_:))))
+    statusCard.addArrangedSubview(makeSwitchRow(title: "Ép Màn 3 (Test bản đồ full 320×216)", isOn: cfg.forceNavScreen3, action: #selector(toggleForceNav(_:))))
     statusCard.addArrangedSubview(makeSwitchRow(title: "Hiện nút nổi Hoa hướng dương", isOn: cfg.showFloatingButton, action: #selector(toggleFloating(_:))))
+    statusCard.addArrangedSubview(makeButton("Kết nối nhanh ESP32", color: accentYellow, action: #selector(quickConnectBle)))
     statusCard.addArrangedSubview(makeButton("Kích hoạt lại HLP Link WazeMod", action: #selector(resetHlpHost)))
     stack.addArrangedSubview(statusCard)
 
@@ -359,7 +361,11 @@ final class SFSettingsViewController: UIViewController, UIDocumentPickerDelegate
     let ble = SFBleManager.shared
     let tcp = SFTcpStreamClient.shared
     let hlp = SFWazeHlpServer.shared
-    statusLabel?.text = "BLE: \(ble.isConnected ? "Đã nối (\(ble.connectedName))" : "Chưa nối")  |  Wi-Fi: \(tcp.isWifiConnected ? "Đã nối" : "Chưa nối")"
+    let bleStateText = ble.isConnected
+      ? "Đã nối (\(ble.connectedName), MTU \(ble.maxWritePayloadSize())B)"
+      : (ble.isScanning ? "Đang quét..." : "Chưa nối")
+    let wifiStateText = tcp.isWifiConnected ? "Đã nối (\(tcp.activeHost))" : "Chưa nối"
+    statusLabel?.text = "BLE: \(bleStateText)\nWi-Fi: \(wifiStateText)"
     routeLabel?.text = "Tuyến stream: \(SFHudBridge.shared.activeRouteLabel)"
     let snap = hlp.snapshot()
     hlpLabel?.text = "Waze HLP/1: \(hlp.isReceivingData ? "Đang nhận (\(snap.speedKmh) km/h, limit \(snap.speedLimitKmh), nav=\(snap.isNavigating ? 1 : 0))" : (hlp.hasConnectedClient ? "Đã nối (chờ gói tin)" : "Chưa nối (bật HUD Link trong WazeMod)"))"
@@ -394,6 +400,11 @@ final class SFSettingsViewController: UIViewController, UIDocumentPickerDelegate
 
   @objc private func toggleEnabled(_ sender: UISwitch) { SFConfig.shared.enabled = sender.isOn }
   @objc private func toggleBleMapStream(_ sender: UISwitch) { SFConfig.shared.bleMapStream = sender.isOn }
+  @objc private func toggleForceNav(_ sender: UISwitch) { SFConfig.shared.forceNavScreen3 = sender.isOn }
+  @objc private func quickConnectBle() {
+    SFBleManager.shared.tryAutoReconnect()
+    SFBleManager.shared.startScan()
+  }
   @objc private func toggleFloating(_ sender: UISwitch) {
     SFConfig.shared.showFloatingButton = sender.isOn
     SFFloatingOverlay.shared.refreshVisibility()

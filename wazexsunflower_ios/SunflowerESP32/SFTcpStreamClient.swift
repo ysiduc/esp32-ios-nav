@@ -2,8 +2,8 @@ import Foundation
 import Network
 
 /// Manages SoftAP TCP (8081), Hotspot Reverse TCP (8082), and legacy WebSocket (8080) streaming to ESP32-S3.
-/// Uses a bounded 2-frame 'K' (0x4B) ACK pipeline and supports exclusive handoff for OTA firmware updates.
-final class SFTcpStreamClient {
+/// Uses a bounded 2-frame 'K' (0x4B) ACK pipeline, true WebSocket open detection, and sends APP_CONNECT on ready.
+final class SFTcpStreamClient: NSObject, URLSessionWebSocketDelegate {
   static let shared = SFTcpStreamClient()
   static let stateChangedNotification = Notification.Name("SFTcpStateChangedNotification")
 
@@ -17,6 +17,7 @@ final class SFTcpStreamClient {
 
   private var _tcpConnected = false
   private var _wsConnected = false
+  private var _wsConnecting = false
   private var _isHotspotTransport = false
   private var _inFlightFrames = 0
   private var _maxInFlight = 2
@@ -28,6 +29,8 @@ final class SFTcpStreamClient {
   private var _otaModeActive = false
   private var _otaRxHandler: ((Data) -> Void)?
   private var _otaDisconnectHandler: ((String) -> Void)?
+
+  var onConnectedChanged: ((Bool) -> Void)?
 
   var isTcpConnected: Bool { lock.lock(); defer { lock.unlock() }; return _tcpConnected }
   var isWsConnected: Bool { lock.lock(); defer { lock.unlock() }; return _wsConnected }
@@ -42,11 +45,12 @@ final class SFTcpStreamClient {
     return Date().timeIntervalSince(waiting) >= 1.4
   }
 
-  private init() {
+  private override init() {
+    super.init()
     let cfg = URLSessionConfiguration.default
     cfg.waitsForConnectivity = false
-    cfg.timeoutIntervalForRequest = 4.0
-    urlSession = URLSession(configuration: cfg)
+    cfg.timeoutIntervalForRequest = 3.0
+    urlSession = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
   }
 
   func start() {
@@ -116,6 +120,10 @@ final class SFTcpStreamClient {
       lock.unlock()
       return
     }
+    if _wsConnected {
+      lock.unlock()
+      return
+    }
     if now.timeIntervalSince(_lastConnectAttemptAt) < 2.8 {
       lock.unlock()
       return
@@ -124,14 +132,20 @@ final class SFTcpStreamClient {
     lock.unlock()
 
     let cfg = SFConfig.shared
-    let staIp = SFBleManager.shared.espStaIp.isEmpty ? cfg.lastEspStaIp : SFBleManager.shared.espStaIp
+    let ble = SFBleManager.shared
     let targetHost: String
-    if cfg.hotspotMode && !staIp.isEmpty {
-      targetHost = staIp
+    let isHotspot: Bool
+    if ble.espWifiMode == "STA" && !ble.espStaIp.isEmpty {
+      targetHost = ble.espStaIp
+      isHotspot = true
+    } else if cfg.hotspotMode && !cfg.lastEspStaIp.isEmpty {
+      targetHost = cfg.lastEspStaIp
+      isHotspot = true
     } else {
       targetHost = SFConfig.defaultApIp
+      isHotspot = false
     }
-    connectTcp(host: targetHost, port: SFConfig.tcpStreamPort, isHotspot: cfg.hotspotMode && targetHost == staIp)
+    connectTcp(host: targetHost, port: SFConfig.tcpStreamPort, isHotspot: isHotspot)
   }
 
   func canSendFrame() -> Bool {
@@ -230,9 +244,24 @@ final class SFTcpStreamClient {
     }
   }
 
+  private func sendHandshakePackets() {
+    let isNav = SFWazeHlpServer.shared.snapshot().isNavigating || SFConfig.shared.forceNavScreen3
+    let hello: [String: Any] = [
+      "type": "APP_CONNECT",
+      "clock": SFBleManager.currentClockHHMM(),
+      "bat": SFLocationTracker.shared.currentBatteryPercent(),
+      "brightness": SFConfig.shared.brightness
+    ]
+    sendJsonPacket(hello)
+    sendJsonPacket(["nav": isNav ? 1 : 0])
+  }
+
   private func connectTcp(host: String, port: UInt16, isHotspot: Bool) {
     closeTcpConnection()
     let params = NWParameters.tcp
+    if !isHotspot && host == SFConfig.defaultApIp {
+      params.requiredInterfaceType = .wifi
+    }
     let tcpOpts = NWProtocolTCP.Options()
     tcpOpts.noDelay = true
     tcpOpts.connectionTimeout = 2
@@ -258,12 +287,15 @@ final class SFTcpStreamClient {
         self.lock.unlock()
         self.closeWebSocket()
         SFTxRxLogger.shared.log("RX", "Đã kết nối TCP stream \(host):\(port)")
+        self.sendHandshakePackets()
+        self.onConnectedChanged?(true)
         self.notifyState()
         self.receiveTcpLoop(conn)
       case .failed, .cancelled:
         let wasConnected = self.isTcpConnected
         self.handleTcpDisconnected(reason: "TCP \(host):\(port) closed")
-        if !wasConnected {
+        if !wasConnected && self.tcpConn === conn {
+          self.tcpConn = nil
           self.connectWebSocketFallback(host: host)
         }
       default:
@@ -271,6 +303,16 @@ final class SFTcpStreamClient {
       }
     }
     conn.start(queue: queue)
+
+    // Watchdog: cancel stuck .waiting/.preparing connections on SoftAP without Internet.
+    queue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+      guard let self = self else { return }
+      if self.tcpConn === conn && !self.isTcpConnected {
+        conn.cancel()
+        self.tcpConn = nil
+        self.connectWebSocketFallback(host: host)
+      }
+    }
   }
 
   private func startReverseHotspotListener() {
@@ -303,6 +345,8 @@ final class SFTcpStreamClient {
           self._lastAckAt = Date()
           self.lock.unlock()
           SFTxRxLogger.shared.log("RX", "ESP32 đã kết nối ngược vào Hotspot TCP 8082")
+          self.sendHandshakePackets()
+          self.onConnectedChanged?(true)
           self.notifyState()
           self.receiveTcpLoop(incoming)
         case .failed, .cancelled:
@@ -348,22 +392,53 @@ final class SFTcpStreamClient {
   }
 
   private func connectWebSocketFallback(host: String) {
-    guard !isTcpConnected, !isWsConnected,
-          let url = URL(string: "ws://\(host):\(SFConfig.wsFallbackPort)"),
+    lock.lock()
+    if _tcpConnected || _wsConnected || _wsConnecting {
+      lock.unlock()
+      return
+    }
+    _wsConnecting = true
+    lock.unlock()
+
+    guard let url = URL(string: "ws://\(host):\(SFConfig.wsFallbackPort)"),
           let session = urlSession else {
+      lock.lock(); _wsConnecting = false; lock.unlock()
       return
     }
     let task = session.webSocketTask(with: url)
     wsTask = task
     task.resume()
+  }
+
+  // MARK: - URLSessionWebSocketDelegate (true open/close state)
+
+  func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocolName: String?) {
+    guard webSocketTask === wsTask else { return }
+    let hostLabel = webSocketTask.originalRequest?.url?.host ?? SFConfig.defaultApIp
     lock.lock()
+    _wsConnecting = false
     _wsConnected = true
     _inFlightFrames = 0
     _awaitingAckSince = nil
-    _activeHost = "\(host):\(SFConfig.wsFallbackPort) (WS)"
+    _lastAckAt = Date()
+    _activeHost = "\(hostLabel):\(SFConfig.wsFallbackPort) (WS)"
     lock.unlock()
+    SFTxRxLogger.shared.log("RX", "Đã mở WebSocket fallback \(_activeHost)")
+    sendHandshakePackets()
+    onConnectedChanged?(true)
     notifyState()
-    receiveWsLoop(task)
+    receiveWsLoop(webSocketTask)
+  }
+
+  func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+    guard webSocketTask === wsTask else { return }
+    closeWebSocket()
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    if task === wsTask {
+      closeWebSocket()
+    }
   }
 
   private func receiveWsLoop(_ task: URLSessionWebSocketTask) {
@@ -401,6 +476,7 @@ final class SFTcpStreamClient {
     let otaDisc = _otaDisconnectHandler
     lock.unlock()
     if was {
+      onConnectedChanged?(false)
       notifyState()
       otaDisc?(reason)
     }
@@ -413,8 +489,10 @@ final class SFTcpStreamClient {
     lock.lock()
     let was = _wsConnected
     _wsConnected = false
+    _wsConnecting = false
     lock.unlock()
     if was {
+      onConnectedChanged?(false)
       notifyState()
     }
   }
