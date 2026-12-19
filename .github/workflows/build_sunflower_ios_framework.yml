@@ -111,8 +111,9 @@ jobs:
           OUT_DIR="wazexsunflower_ios/build_ci"
           REPACK_DIR="${OUT_DIR}/repack"
 
-          python3 -m pip install --quiet pillow
-          python3 wazexsunflower_ios/scripts/patch_waze_ipa.py \
+          python3 -m venv "${OUT_DIR}/venv"
+          "${OUT_DIR}/venv/bin/pip" install --quiet pillow
+          "${OUT_DIR}/venv/bin/python" wazexsunflower_ios/scripts/patch_waze_ipa.py \
             --input-ipa "${OUT_DIR}/333.ipa" \
             --framework "${OUT_DIR}/SunflowerESP32.framework" \
             --icon mobile_app/assets/themes/app_icon.png \
