@@ -1,4 +1,4 @@
-name: Build SunflowerESP32 iOS Framework
+name: Build WazexSunflower iOS IPA
 
 on:
   push:
@@ -8,11 +8,14 @@ on:
       - '.github/workflows/build_sunflower_ios_framework.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build-framework:
-    name: Compile SunflowerESP32.framework (arm64)
+  build-ipa:
+    name: Build & Sign WazexSunflower_iOS.ipa (arm64)
     runs-on: macos-15-intel
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: 1. Checkout
@@ -88,13 +91,77 @@ jobs:
 
           codesign --force --sign - "${FW_DIR}"
 
-      - name: 3. Package & Upload SunflowerESP32.framework
-        run: |
-          cd wazexsunflower_ios/build_ci
-          zip -r -y -q SunflowerESP32.framework.zip SunflowerESP32.framework
-          ls -lh SunflowerESP32.framework.zip
+          (cd "${OUT_DIR}" && zip -r -y -q SunflowerESP32.framework.zip SunflowerESP32.framework)
+          ls -lh "${OUT_DIR}/SunflowerESP32.framework.zip"
 
-      - name: 4. Upload artifact
+      - name: 3. Download Base 333.ipa from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download wazemod-base-5.23.0 \
+            --repo "${{ github.repository }}" \
+            -p 333.ipa \
+            -D wazexsunflower_ios/build_ci
+          ls -lh wazexsunflower_ios/build_ci/333.ipa
+
+      - name: 4. Patch 333.ipa, macOS codesign inside-out & Package WazexSunflower_iOS.ipa
+        run: |
+          set -euo pipefail
+          OUT_DIR="wazexsunflower_ios/build_ci"
+          REPACK_DIR="${OUT_DIR}/repack"
+
+          python3 -m pip install --quiet pillow
+          python3 wazexsunflower_ios/scripts/patch_waze_ipa.py \
+            --input-ipa "${OUT_DIR}/333.ipa" \
+            --framework "${OUT_DIR}/SunflowerESP32.framework" \
+            --icon mobile_app/assets/themes/app_icon.png \
+            --output-ipa "${OUT_DIR}/WazexSunflower_unsigned.ipa"
+
+          rm -rf "${REPACK_DIR}"
+          mkdir -p "${REPACK_DIR}"
+          unzip -q "${OUT_DIR}/WazexSunflower_unsigned.ipa" -d "${REPACK_DIR}"
+
+          APP_DIR="${REPACK_DIR}/Payload/Waze.app"
+          echo "=== Checking injected Mach-O load commands ==="
+          OTOOL_OUT="$(otool -L "${APP_DIR}/Waze")"
+          echo "${OTOOL_OUT}" | grep -E "WazeMod|SunflowerESP32"
+          echo "${OTOOL_OUT}" | grep -q "WazeMod.framework/WazeMod"
+          echo "${OTOOL_OUT}" | grep -q "SunflowerESP32.framework/SunflowerESP32"
+
+          echo "=== Signing nested frameworks & extensions (inside-out) ==="
+          if [ -d "${APP_DIR}/Frameworks" ]; then
+            for fw in "${APP_DIR}/Frameworks"/*.framework; do
+              [ -d "${fw}" ] || continue
+              echo "Signing framework: ${fw}"
+              codesign --force --sign - "${fw}"
+            done
+          fi
+          if [ -d "${APP_DIR}/PlugIns" ]; then
+            for ex in "${APP_DIR}/PlugIns"/*.appex; do
+              [ -d "${ex}" ] || continue
+              echo "Signing appex: ${ex}"
+              codesign --force --sign - "${ex}"
+            done
+          fi
+          echo "Signing main app bundle: ${APP_DIR}"
+          codesign --force --sign - "${APP_DIR}"
+
+          echo "=== Verifying codesign ==="
+          codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+
+          rm -f "${OUT_DIR}/WazexSunflower_iOS.ipa"
+          (cd "${REPACK_DIR}" && zip -r -y -q ../WazexSunflower_iOS.ipa Payload)
+          ls -lh "${OUT_DIR}/WazexSunflower_iOS.ipa"
+
+      - name: 5. Upload WazexSunflower_iOS.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WazexSunflower_iOS_ipa
+          path: wazexsunflower_ios/build_ci/WazexSunflower_iOS.ipa
+          retention-days: 14
+
+      - name: 6. Upload SunflowerESP32.framework artifact
         uses: actions/upload-artifact@v4
         with:
           name: SunflowerESP32_framework
