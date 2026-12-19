@@ -1,0 +1,102 @@
+name: Build SunflowerESP32 iOS Framework
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'wazexsunflower_ios/**'
+      - '.github/workflows/build_sunflower_ios_framework.yml'
+  workflow_dispatch:
+
+jobs:
+  build-framework:
+    name: Compile SunflowerESP32.framework (arm64)
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+
+    steps:
+      - name: 1. Checkout
+        uses: actions/checkout@v4
+
+      - name: 2. Compile ObjC & Swift into SunflowerESP32.framework
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          SWIFT_LIB_DIR="$(dirname "$(xcrun --find swiftc)")/../lib/swift/iphoneos"
+          SRC_DIR="wazexsunflower_ios/SunflowerESP32"
+          OUT_DIR="wazexsunflower_ios/build_ci"
+          FW_DIR="${OUT_DIR}/SunflowerESP32.framework"
+
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${FW_DIR}/Themes"
+
+          echo "SDK: ${SDK}"
+          xcrun --version || true
+          xcrun swiftc --version
+
+          # Compile Objective-C bootstrap constructor
+          xcrun clang -arch arm64 -isysroot "${SDK}" -miphoneos-version-min=16.0 \
+            -fobjc-arc -fmodules -O2 \
+            -c "${SRC_DIR}/SFBootstrap.m" \
+            -o "${OUT_DIR}/SFBootstrap.o"
+
+          # Compile Swift module
+          xcrun swiftc -swift-version 5 \
+            -target arm64-apple-ios16.0 \
+            -sdk "${SDK}" \
+            -parse-as-library \
+            -module-name SunflowerESP32 \
+            -O -whole-module-optimization \
+            -emit-object \
+            "${SRC_DIR}"/*.swift \
+            -o "${OUT_DIR}/SunflowerESP32Swift.o"
+
+          # Link dynamic framework
+          xcrun clang -arch arm64 -isysroot "${SDK}" -miphoneos-version-min=16.0 \
+            -dynamiclib \
+            -install_name @rpath/SunflowerESP32.framework/SunflowerESP32 \
+            -Wl,-rpath,@executable_path/Frameworks \
+            -Wl,-rpath,/usr/lib/swift \
+            -L"${SWIFT_LIB_DIR}" \
+            "${OUT_DIR}/SFBootstrap.o" \
+            "${OUT_DIR}/SunflowerESP32Swift.o" \
+            -framework Foundation \
+            -framework UIKit \
+            -framework CoreBluetooth \
+            -framework CoreLocation \
+            -framework Network \
+            -framework CryptoKit \
+            -framework CoreGraphics \
+            -framework QuartzCore \
+            -framework UniformTypeIdentifiers \
+            -framework AVFoundation \
+            -o "${FW_DIR}/SunflowerESP32"
+
+          chmod +x "${FW_DIR}/SunflowerESP32"
+          cp "${SRC_DIR}/Info.plist" "${FW_DIR}/Info.plist"
+          cp mobile_app/assets/themes/theme_1_bg.png "${FW_DIR}/Themes/"
+          cp mobile_app/assets/themes/theme_2_bg.png "${FW_DIR}/Themes/"
+          cp mobile_app/assets/themes/theme_3_bg.png "${FW_DIR}/Themes/"
+          cp mobile_app/assets/themes/theme_4_bg.png "${FW_DIR}/Themes/"
+          cp mobile_app/assets/themes/theme_5_bg.png "${FW_DIR}/Themes/"
+          cp mobile_app/assets/themes/app_icon.png "${FW_DIR}/Themes/"
+
+          echo "=== Framework Verification ==="
+          file "${FW_DIR}/SunflowerESP32"
+          otool -L "${FW_DIR}/SunflowerESP32"
+          ls -lh "${FW_DIR}" "${FW_DIR}/Themes"
+
+          codesign --force --sign - "${FW_DIR}"
+
+      - name: 3. Package & Upload SunflowerESP32.framework
+        run: |
+          cd wazexsunflower_ios/build_ci
+          zip -r -y -q SunflowerESP32.framework.zip SunflowerESP32.framework
+          ls -lh SunflowerESP32.framework.zip
+
+      - name: 4. Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SunflowerESP32_framework
+          path: wazexsunflower_ios/build_ci/SunflowerESP32.framework.zip
+          retention-days: 14
