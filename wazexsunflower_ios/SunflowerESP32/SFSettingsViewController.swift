@@ -509,9 +509,9 @@ final class SFSettingsViewController: UIViewController, UIDocumentPickerDelegate
     if let d = jpg, d.count > 28000 { jpg = resized.jpegData(compressionQuality: 0.48) }
     guard let finalJpg = jpg else { return }
     try? finalJpg.write(to: SFConfig.customBgURL(target: pendingBgTarget))
-    SFBleManager.shared.uploadBackgroundToSpiffs(finalJpg, target: pendingBgTarget) { [weak self] ok in
+    SFBleManager.shared.uploadBackgroundToSpiffs(finalJpg, target: pendingBgTarget, completion: { [weak self] ok in
       self?.showToast(ok ? "Đã tải ảnh nền lên ESP32!" : "Tải ảnh nền thất bại (kiểm tra kết nối BLE)")
-    }
+    })
   }
 
   @objc private func deleteAllBg() {

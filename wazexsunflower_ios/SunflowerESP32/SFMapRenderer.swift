@@ -214,7 +214,7 @@ final class SFMapRenderer {
         outFmt.scale = 1.0
         outFmt.opaque = true
         captured = UIGraphicsImageRenderer(size: outSize, format: outFmt).image { _ in
-          drawAspectFill(cropped, in: CGRect(origin: .zero, size: outSize))
+          self.drawAspectFill(cropped, in: CGRect(origin: .zero, size: outSize))
         }
       }
     }
