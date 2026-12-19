@@ -14,30 +14,17 @@ enum SFMapRenderMode: Int {
 }
 
 enum SFMapStyle: String, CaseIterable {
-  case voyager = "voyager"
-  case darkMatter = "dark_matter"
-  case osmStandard = "osm_standard"
+  case osm3dLight = "osm3d_light"
+  case osm3dDark = "osm3d_dark"
 
   var title: String {
     switch self {
-    case .voyager: return "Sáng (Voyager)"
-    case .darkMatter: return "Tối (Dark Matter)"
-    case .osmStandard: return "Chuẩn OSM"
+    case .osm3dLight: return "Khối 2.5D Sáng"
+    case .osm3dDark: return "Khối 2.5D Tối"
     }
   }
 
-  func tileURL(z: Int, x: Int, y: Int) -> URL? {
-    switch self {
-    case .voyager:
-      let sub = ["a", "b", "c"][abs(x + y) % 3]
-      return URL(string: "https://\(sub).basemaps.cartocdn.com/rastertiles/voyager/\(z)/\(x)/\(y).png")
-    case .darkMatter:
-      let sub = ["a", "b", "c"][abs(x + y) % 3]
-      return URL(string: "https://\(sub).basemaps.cartocdn.com/dark_all/\(z)/\(x)/\(y).png")
-    case .osmStandard:
-      return URL(string: "https://tile.openstreetmap.org/\(z)/\(x)/\(y).png")
-    }
-  }
+  var isDark: Bool { self == .osm3dDark }
 }
 
 final class SFConfig {
@@ -90,7 +77,7 @@ final class SFConfig {
       Keys.bleName: Self.defaultBleName,
       Keys.bleMapStream: true,
       Keys.mapMode: SFMapRenderMode.mapWithHud.rawValue,
-      Keys.mapStyle: SFMapStyle.voyager.rawValue,
+      Keys.mapStyle: SFMapStyle.osm3dLight.rawValue,
       Keys.minimapZoom: 17,
       Keys.fps: 18,
       Keys.brightness: 100,
@@ -154,8 +141,8 @@ final class SFConfig {
   var mapStyle: SFMapStyle {
     get {
       lock.lock(); defer { lock.unlock() }
-      let raw = defaults.string(forKey: Keys.mapStyle) ?? SFMapStyle.voyager.rawValue
-      return SFMapStyle(rawValue: raw) ?? .voyager
+      let raw = defaults.string(forKey: Keys.mapStyle) ?? SFMapStyle.osm3dLight.rawValue
+      return SFMapStyle(rawValue: raw) ?? .osm3dLight
     }
     set { lock.lock(); defaults.set(newValue.rawValue, forKey: Keys.mapStyle); lock.unlock(); notifyChanged() }
   }

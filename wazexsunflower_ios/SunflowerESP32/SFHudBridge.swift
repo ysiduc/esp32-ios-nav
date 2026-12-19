@@ -10,6 +10,16 @@ public final class SunflowerRuntime: NSObject {
     SFWazeHlpServer.shared.start()
   }
 
+  @objc public static func updateDirectHookWithDictionary(_ dict: NSDictionary) {
+    var swiftDict: [String: Any] = [:]
+    for (k, v) in dict {
+      if let ks = k as? String {
+        swiftDict[ks] = v
+      }
+    }
+    SFWazeHlpServer.shared.applyDirectHookUpdate(swiftDict)
+  }
+
   @objc public static func bootstrap() {
     guard !bootstrapped else { return }
     bootstrapped = true
@@ -29,6 +39,7 @@ final class SFHudBridge {
   private var maintainTimer: DispatchSourceTimer?
   private var isRendering = false
   private var lastNavSent: Bool? = nil
+  private var lastNavSyncAt: Date = .distantPast
   private var lastBleFrameAt: Date = .distantPast
   private var _latestPreview: UIImage? = nil
   private var _activeRouteLabel = "Chờ kết nối"
@@ -129,10 +140,26 @@ final class SFHudBridge {
     let wifiConnected = SFTcpStreamClient.shared.isWifiConnected
     let wifiStalled = SFTcpStreamClient.shared.isStalled
 
-    // Keep ESP32 nav screen state synchronized via BLE JSON
-    if bleConnected && lastNavSent != isNav {
+    // Keep ESP32 nav screen state (Màn 2 / Màn 3) synchronized via BOTH BLE and Wi-Fi TCP.
+    let nowNav = Date()
+    let shouldSyncNav = (lastNavSent != isNav) || (isNav && nowNav.timeIntervalSince(lastNavSyncAt) >= 1.5)
+    if shouldSyncNav && (bleConnected || wifiConnected) {
       lastNavSent = isNav
-      SFBleManager.shared.sendNavState(isNav: isNav, telemetry: telemetry)
+      lastNavSyncAt = nowNav
+      if bleConnected {
+        SFBleManager.shared.sendNavState(isNav: isNav, telemetry: telemetry)
+      }
+      if wifiConnected {
+        let navObj: [String: Any] = [
+          "nav": isNav ? 1 : 0,
+          "turn": telemetry.espTurnCode,
+          "dist": telemetry.turnDistMeters,
+          "speed": telemetry.speedKmh,
+          "eta": max(1, telemetry.etaMinutes),
+          "street": !telemetry.nextStreet.isEmpty ? telemetry.nextStreet : telemetry.currentStreet
+        ]
+        SFTcpStreamClient.shared.sendJsonPacket(navObj)
+      }
     }
 
     let previewMode = cfg.previewScreen

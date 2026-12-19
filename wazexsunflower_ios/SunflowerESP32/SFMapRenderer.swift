@@ -16,14 +16,11 @@ final class SFMapRenderer {
   private let urlSession: URLSession
 
   private init() {
-    tileCache.countLimit = 80
+    tileCache.countLimit = 4
     let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
     diskCacheDir = caches.appendingPathComponent("SunflowerTiles", isDirectory: true)
-    try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
-
     let cfg = URLSessionConfiguration.default
     cfg.timeoutIntervalForRequest = 4.0
-    cfg.httpAdditionalHeaders = ["User-Agent": "WazexSunflower-iOS/1.0"]
     urlSession = URLSession(configuration: cfg)
   }
 
@@ -39,8 +36,10 @@ final class SFMapRenderer {
     let cfg = SFConfig.shared
     let baseW = isNav ? 320 : 144
     let baseH = isNav ? 216 : 224
-    let outW = halfRes ? (isNav ? 160 : 72) : baseW
-    let outH = halfRes ? (isNav ? 108 : 112) : baseH
+    // Màn 2 ALWAYS outputs full 144x224 so it fills the minimap box cleanly on every firmware (never 1/4 corner).
+    let useHalfResNav = isNav && halfRes
+    let outW = useHalfResNav ? 160 : baseW
+    let outH = useHalfResNav ? 108 : baseH
 
     var baseImage: UIImage? = nil
     if cfg.mapMode == .wazeScreenCapture {
@@ -80,7 +79,7 @@ final class SFMapRenderer {
       encodeImg = rendered
     }
 
-    let initialQ: CGFloat = halfRes ? (isNav ? 0.32 : 0.38) : 0.72
+    let initialQ: CGFloat = useHalfResNav ? 0.34 : (isNav ? 0.72 : 0.68)
     let jpg = compressAdaptive(image: encodeImg, initialQuality: initialQ, maxBytes: maxBytes)
     return (jpg, rendered)
   }
@@ -236,7 +235,7 @@ final class SFMapRenderer {
     style: SFMapStyle,
     zoom: Int
   ) -> UIImage {
-    let isDark = (style == .darkMatter)
+    let isDark = style.isDark
     let size = CGSize(width: width, height: height)
     let fmt = UIGraphicsImageRendererFormat()
     fmt.scale = 1.0
@@ -244,45 +243,19 @@ final class SFMapRenderer {
 
     return UIGraphicsImageRenderer(size: size, format: fmt).image { rendererCtx in
       let ctx = rendererCtx.cgContext
-      // Base map background color
-      (isDark ? UIColor(red: 0.06, green: 0.08, blue: 0.12, alpha: 1.0)
-              : UIColor(red: 0.94, green: 0.95, blue: 0.92, alpha: 1.0)).setFill()
-      ctx.fill(CGRect(origin: .zero, size: size))
+      // Render genuine extruded 2.5D OpenStreetMap vector blocks (OpenFreeMap / MapTiler MVT)
+      SFOsm3DRenderer.shared.render(
+        in: ctx,
+        width: width,
+        height: height,
+        isNav: isNav,
+        isDark: isDark,
+        location: location,
+        zoom: zoom
+      )
 
       let vx = isNav ? CGFloat(width) * 0.68 : CGFloat(width) * 0.50
-      let vy = isNav ? CGFloat(height) * 0.72 : CGFloat(height) * 0.62
-
-      // Draw rotated raster OSM / Carto tiles around current location
-      let tileSize: Double = 256.0
-      let worldPx = Self.latLonToWorldPixel(lat: location.lat, lon: location.lon, zoom: zoom)
-      let centerTileX = Int(floor(worldPx.x / tileSize))
-      let centerTileY = Int(floor(worldPx.y / tileSize))
-      let maxTile = (1 << zoom) - 1
-
-      ctx.saveGState()
-      ctx.translateBy(x: vx, y: vy)
-      ctx.rotate(by: CGFloat(-location.headingDeg * .pi / 180.0))
-
-      for dy in -1...1 {
-        for dx in -1...1 {
-          let tx = centerTileX + dx
-          let ty = centerTileY + dy
-          guard ty >= 0 && ty <= maxTile else { continue }
-          let wrapX = ((tx % (maxTile + 1)) + (maxTile + 1)) % (maxTile + 1)
-          let drawX = CGFloat(Double(tx) * tileSize - worldPx.x)
-          let drawY = CGFloat(Double(ty) * tileSize - worldPx.y)
-          let rect = CGRect(x: drawX, y: drawY, width: CGFloat(tileSize), height: CGFloat(tileSize))
-          if let tile = loadOrFetchTile(style: style, z: zoom, x: wrapX, y: ty) {
-            tile.draw(in: rect)
-          } else {
-            // Subtle fallback grid so map never looks blank while offline
-            ctx.setStrokeColor((isDark ? UIColor(white: 1.0, alpha: 0.08) : UIColor(white: 0.0, alpha: 0.06)).cgColor)
-            ctx.setLineWidth(1.0)
-            ctx.stroke(rect)
-          }
-        }
-      }
-      ctx.restoreGState()
+      let vy = isNav ? CGFloat(height) * 0.72 : CGFloat(height) * 0.60
 
       // Draw vehicle puck (Google/Waze cobalt arrow)
       drawVehiclePuck(ctx: ctx, vx: vx, vy: vy)
@@ -298,8 +271,9 @@ final class SFMapRenderer {
           location: location
         )
       } else {
-        // Standby Màn 2 mini street pill + speed
-        let spd = telemetry.lastPacketAt != nil ? telemetry.speedKmh : Int(location.speedKmh.rounded())
+        // Standby Màn 2 mini speed badge
+        let hasWaze = telemetry.lastPacketAt != nil || telemetry.lastDirectHookAt != nil
+        let spd = hasWaze ? telemetry.speedKmh : Int(location.speedKmh.rounded())
         let badgeRect = CGRect(x: 6, y: 6, width: 46, height: 22)
         let path = UIBezierPath(roundedRect: badgeRect, cornerRadius: 8)
         UIColor(red: 0.08, green: 0.09, blue: 0.12, alpha: 0.90).setFill()
@@ -346,7 +320,8 @@ final class SFMapRenderer {
     let distStr = telemetry.turnDistMeters >= 1000
       ? String(format: "%.1f km", Double(telemetry.turnDistMeters) / 1000.0)
       : "\(telemetry.turnDistMeters) m"
-    let speedVal = telemetry.lastPacketAt != nil ? telemetry.speedKmh : Int(location.speedKmh.rounded())
+    let hasWaze = telemetry.lastPacketAt != nil || telemetry.lastDirectHookAt != nil
+    let speedVal = hasWaze ? telemetry.speedKmh : Int(location.speedKmh.rounded())
     let speedLimit = telemetry.speedLimitKmh > 0 ? telemetry.speedLimitKmh : 50
     let isOverSpeed = telemetry.isOverSpeed || (speedVal > speedLimit + 2)
     let etaText = telemetry.etaMinutes > 0 ? "\(telemetry.etaMinutes) phút" : "Đang đi"
@@ -587,41 +562,6 @@ final class SFMapRenderer {
   }
 
   private func loadOrFetchTile(style: SFMapStyle, z: Int, x: Int, y: Int) -> UIImage? {
-    let key = "\(style.rawValue)_\(z)_\(x)_\(y)"
-    if let mem = tileCache.object(forKey: key as NSString) {
-      return mem
-    }
-    let fileURL = diskCacheDir.appendingPathComponent("\(key).png")
-    if let data = try? Data(contentsOf: fileURL), let img = UIImage(data: data) {
-      tileCache.setObject(img, forKey: key as NSString)
-      return img
-    }
-    fetchLock.lock()
-    if inFlightTiles.contains(key) {
-      fetchLock.unlock()
-      return nil
-    }
-    inFlightTiles.insert(key)
-    fetchLock.unlock()
-
-    guard let url = style.tileURL(z: z, x: x, y: y) else {
-      fetchLock.lock(); inFlightTiles.remove(key); fetchLock.unlock()
-      return nil
-    }
-    urlSession.dataTask(with: url) { [weak self] data, resp, _ in
-      guard let self = self else { return }
-      defer {
-        self.fetchLock.lock()
-        self.inFlightTiles.remove(key)
-        self.fetchLock.unlock()
-      }
-      guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-            let d = data, let img = UIImage(data: d) else {
-        return
-      }
-      self.tileCache.setObject(img, forKey: key as NSString)
-      try? d.write(to: fileURL)
-    }.resume()
     return nil
   }
 

@@ -12,6 +12,14 @@ static void SunflowerESP32Bootstrap(void) {
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
+      Class hookClass = NSClassFromString(@"SFWazeDirectHook");
+      SEL hookSel = NSSelectorFromString(@"installHooks");
+      if (hookClass != Nil && [hookClass respondsToSelector:hookSel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [hookClass performSelector:hookSel];
+#pragma clang diagnostic pop
+      }
       Class runtimeClass = NSClassFromString(@"SunflowerRuntime");
       SEL earlySel = NSSelectorFromString(@"startHlpEarly");
       if (runtimeClass != Nil && [runtimeClass respondsToSelector:earlySel]) {

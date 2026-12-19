@@ -36,7 +36,7 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
   private var _connectedName = ""
   private var _espFirmwareVersion = ""
   private var _espSupportsOta = false
-  private var _espSupportsBleScale = true
+  private var _espSupportsBleScale = false
   private var _espWifiMode = "AP"
   private var _espWifiStatus = "disconnected"
   private var _espStaIp = ""
@@ -65,6 +65,17 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
   var espStaIp: String { lock.lock(); defer { lock.unlock() }; return _espStaIp }
   var espGatewayIp: String { lock.lock(); defer { lock.unlock() }; return _espGatewayIp }
   var isSendingJpeg: Bool { lock.lock(); defer { lock.unlock() }; return _isSendingJpeg }
+  var bleAuthStatusText: String {
+    guard let c = central else { return "Đang khởi tạo..." }
+    switch c.state {
+    case .poweredOn: return "Đã bật"
+    case .poweredOff: return "Đang tắt Bluetooth"
+    case .unauthorized: return "Chưa cấp quyền BT"
+    case .unsupported: return "Không hỗ trợ BLE"
+    case .resetting: return "Đang reset BT..."
+    default: return "Đang chờ..."
+    }
+  }
 
   private override init() {
     super.init()
@@ -673,7 +684,12 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
       notifyState()
     } else if type == "DEVICE_CONFIG" {
       lock.lock()
-      if let fw = obj["fw_ver"] as? String { _espFirmwareVersion = fw }
+      if let fw = obj["fw_ver"] as? String {
+        _espFirmwareVersion = fw
+        if Self.isVersionAtLeast(fw, 2, 0, 3) {
+          _espSupportsBleScale = true
+        }
+      }
       if let ota = obj["ota"] as? Bool { _espSupportsOta = ota }
       else if let otaNum = obj["ota"] as? Int { _espSupportsOta = (otaNum != 0) }
       if let scale = obj["ble_scale"] as? Bool { _espSupportsBleScale = scale }
@@ -711,6 +727,17 @@ final class SFBleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     DispatchQueue.main.async {
       NotificationCenter.default.post(name: Self.devicesChangedNotification, object: nil)
     }
+  }
+
+  private static func isVersionAtLeast(_ ver: String, _ major: Int, _ minor: Int, _ patch: Int) -> Bool {
+    let cleaned = ver.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+    let parts = cleaned.split(separator: ".").map { Int($0) ?? 0 }
+    let vMaj = parts.count > 0 ? parts[0] : 0
+    let vMin = parts.count > 1 ? parts[1] : 0
+    let vPat = parts.count > 2 ? parts[2] : 0
+    if vMaj != major { return vMaj > major }
+    if vMin != minor { return vMin > minor }
+    return vPat >= patch
   }
 
   static func currentClockHHMM() -> String {

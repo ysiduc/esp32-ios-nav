@@ -37,11 +37,16 @@ jobs:
           xcrun --version || true
           xcrun swiftc --version
 
-          # Compile Objective-C bootstrap constructor
+          # Compile Objective-C bootstrap constructor & Waze direct runtime hooks + zlib helper
           xcrun clang -arch arm64 -isysroot "${SDK}" -miphoneos-version-min=16.0 \
             -fobjc-arc -fmodules -O2 \
             -c "${SRC_DIR}/SFBootstrap.m" \
             -o "${OUT_DIR}/SFBootstrap.o"
+
+          xcrun clang -arch arm64 -isysroot "${SDK}" -miphoneos-version-min=16.0 \
+            -fobjc-arc -fmodules -O2 \
+            -c "${SRC_DIR}/SFWazeDirectHook.m" \
+            -o "${OUT_DIR}/SFWazeDirectHook.o"
 
           # Compile Swift module
           xcrun swiftc -swift-version 5 \
@@ -62,7 +67,9 @@ jobs:
             -Wl,-rpath,/usr/lib/swift \
             -L"${SWIFT_LIB_DIR}" \
             "${OUT_DIR}/SFBootstrap.o" \
+            "${OUT_DIR}/SFWazeDirectHook.o" \
             "${OUT_DIR}/SunflowerESP32Swift.o" \
+            -lz \
             -framework Foundation \
             -framework UIKit \
             -framework CoreBluetooth \

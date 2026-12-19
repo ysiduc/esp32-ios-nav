@@ -18,6 +18,7 @@ struct SFWazeTelemetrySnapshot {
   var hazardType: String = ""
   var hazardDistMeters: Int = -1
   var lastPacketAt: Date? = nil
+  var lastDirectHookAt: Date? = nil
 }
 
 /// Local WebSocket server implementing WazeMod HLP/1 protocol on 127.0.0.1:18080/hlp.
@@ -43,8 +44,35 @@ final class SFWazeHlpServer {
   }
 
   var isReceivingData: Bool {
-    guard let last = snapshot().lastPacketAt else { return false }
-    return Date().timeIntervalSince(last) < 6.0
+    let s = snapshot()
+    let now = Date()
+    if let last = s.lastPacketAt, now.timeIntervalSince(last) < 6.0 { return true }
+    if let dh = s.lastDirectHookAt, now.timeIntervalSince(dh) < 6.0 { return true }
+    return false
+  }
+
+  var hasDirectHookData: Bool {
+    guard let dh = snapshot().lastDirectHookAt else { return false }
+    return Date().timeIntervalSince(dh) < 8.0
+  }
+
+  func applyDirectHookUpdate(_ obj: [String: Any]) {
+    lock.lock()
+    var s = latest
+    s.lastDirectHookAt = Date()
+    if let nav = intValue(obj["nav"]) { s.isNavigating = (nav != 0) }
+    if let spd = intValue(obj["speed"]) { s.speedKmh = max(0, spd) }
+    if let lim = intValue(obj["limit"]) { s.speedLimitKmh = lim > 0 ? lim : s.speedLimitKmh }
+    if let over = intValue(obj["over"]) { s.isOverSpeed = (over != 0) }
+    if let trn = intValue(obj["turn"]) { s.espTurnCode = trn }
+    if let td = intValue(obj["turnDist"]) { s.turnDistMeters = max(0, td) }
+    if let rm = intValue(obj["remainingMeters"]) { s.remainingMeters = max(0, rm) }
+    if let etaMin = intValue(obj["etaMinutes"]) { s.etaMinutes = max(0, etaMin) }
+    if let next = obj["nextStreet"] as? String, !next.isEmpty { s.nextStreet = next }
+    if let cur = obj["currentStreet"] as? String, !cur.isEmpty { s.currentStreet = cur }
+    latest = s
+    lock.unlock()
+    onTelemetryUpdated?(s)
   }
 
   var hasConnectedClient: Bool {
